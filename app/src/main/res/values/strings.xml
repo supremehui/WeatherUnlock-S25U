@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WeatherUnlock</string>
+    <string name="module_description">Experimental de-AI unlock for Samsung weather scene wallpaper. Bypasses AICore checks and forces the non-LoRA weather worker. Test only; may fail or crash.</string>
+</resources>
