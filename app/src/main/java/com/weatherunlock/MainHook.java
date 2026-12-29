@@ -16,8 +16,11 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.Calendar;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -29,8 +32,9 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * WeatherUnlock v2.0-S25U:
- * Full realistic multi-layer climate & day/sunset/night composition engine + AI watermark removal.
+ * WeatherUnlock v3.0 (Universal Auto-Adapter):
+ * Uses DexFeatureFinder to automatically locate obfuscated classes & methods across
+ * One UI 7 / 8 / 8.5 / 9 and Galaxy S23 / S24 / S25 / S26 without hardcoding R8 names.
  */
 public final class MainHook implements IXposedHookLoadPackage {
 
@@ -40,6 +44,19 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static final String FF_CLASS = "com.samsung.android.feature.SemFloatingFeature";
     private static final String FF_WALLPAPER_STYLE =
             "SEC_FLOATING_FEATURE_LOCKSCREEN_CONFIG_WALLPAPER_STYLE";
+    private static final String FF_TIME_WEATHER =
+            "SEC_FLOATING_FEATURE_GENAI_SUPPORT_TIME_WEATHER_WALLPAPER";
+
+    // Feature strings for automatic DEX discovery
+    private static final String STR_AICORE_URI = "content://com.samsung.android.aicore.feature";
+    private static final String STR_VISIONLVM = "visionlvm";
+    private static final String STR_WEATHER_LANDING = "WeatherLandingController";
+    private static final String STR_CURRENT_WEATHER = "CurrentWeatherData";
+    private static final String STR_CREATE_EFFECT = "createWeatherEffect, weatherEffect=";
+    private static final String STR_CREATE_EFFECT_V9 = "createWeatherEffect final weather effect=";
+    private static final String STR_AGSL_INCLUDE = "[ \\t]*#include +\"([\\w\\d./]+)\"";
+    private static final String STR_FOG_SHADER = "shaders/fog_effect.agsl";
+    private static final String STR_AI_WATERMARK_NODE = "AiWatermarkNode";
 
     // WeatherIcon constants
     private static final int ICON_SUNNY = 0;
@@ -71,17 +88,17 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static final int ICON_RAIN_AND_SLEET = 28;
     private static final int ICON_HAIL = 29;
 
-    // Time-of-day phases derived from Samsung Weather's exact sunrise/sunset timestamps
+    // Time-of-day phases
     private static final int TIME_DAY = 0;
-    private static final int TIME_TWILIGHT = 1; // SUNRISE / SUNSET
-    private static final int TIME_NIGHT = 2;    // EVENING / NIGHT / MIDNIGHT
+    private static final int TIME_TWILIGHT = 1;
+    private static final int TIME_NIGHT = 2;
 
     private static final AtomicBoolean LOGGED_FF = new AtomicBoolean(false);
     private static final AtomicBoolean LOGGED_FEATURE = new AtomicBoolean(false);
     private static final AtomicBoolean LOGGED_FLAG = new AtomicBoolean(false);
 
     private static volatile int sLastWeatherIconId = -1;
-    private static volatile int sTimePhase = -1; // -1 = fallback to local clock until J1.a.c() fires
+    private static volatile int sTimePhase = -1;
     private static XSharedPreferences sPrefs;
 
     // In-memory cached preferences (zero disk IO on per-frame render hot path)
@@ -150,23 +167,31 @@ public final class MainHook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (lpparam == null) return;
+        String apkPath = (lpparam.appInfo != null) ? lpparam.appInfo.sourceDir : null;
+
         if (PKG_DRESSROOM.equals(lpparam.packageName)) {
-            log("loaded pkg=" + lpparam.packageName + " (v2.0-S25U)");
+            log("loaded DressRoom (v3.1 Universal), apk=" + apkPath);
             hookFloatingFeature(lpparam.classLoader);
-            hookAicoreCapability(lpparam.classLoader);
-            hookPluginFlag(lpparam.classLoader);
+            Map<String, List<String>> found = DexFeatureFinder.findClassesByStrings(
+                    apkPath, STR_AICORE_URI, STR_VISIONLVM, STR_WEATHER_LANDING);
+            hookAicoreCapabilityAuto(lpparam.classLoader, found.get(STR_AICORE_URI));
+            hookPluginFlagAuto(lpparam.classLoader, found.get(STR_VISIONLVM), found.get(STR_WEATHER_LANDING));
         } else if (PKG_SPRITE.equals(lpparam.packageName)) {
             reloadCachedPrefs();
-            log("loaded pkg=" + lpparam.packageName + " (v2.0-S25U ClimateEngine)");
-            hookSpriteWeatherMapping(lpparam.classLoader);
-            hookSpriteOutdoorGuard(lpparam.classLoader);
-            hookSpriteShaderLoader(lpparam.classLoader);
+            log("loaded SpriteWallpaper (v3.1 Universal), apk=" + apkPath);
+            Map<String, List<String>> found = DexFeatureFinder.findClassesByStrings(
+                    apkPath, STR_CURRENT_WEATHER, STR_CREATE_EFFECT, STR_CREATE_EFFECT_V9,
+                    STR_AGSL_INCLUDE, STR_FOG_SHADER, STR_AI_WATERMARK_NODE);
+            hookSpriteWeatherMappingAuto(lpparam.classLoader, found.get(STR_CURRENT_WEATHER));
+            hookSpriteOutdoorGuardAuto(lpparam.classLoader,
+                    found.get(STR_CREATE_EFFECT), found.get(STR_CREATE_EFFECT_V9), found.get(STR_FOG_SHADER));
+            hookSpriteShaderLoaderAuto(lpparam.classLoader, found.get(STR_AGSL_INCLUDE));
             hookRuntimeShaderUniforms();
-            hookWatermarkRemoval(lpparam.classLoader);
+            hookWatermarkRemovalAuto(lpparam.classLoader, found.get(STR_AI_WATERMARK_NODE));
         }
     }
 
-    // ==================== DressRoom Hooks ====================
+    // ==================== DressRoom Auto Hooks ====================
 
     private void hookFloatingFeature(ClassLoader cl) {
         Class<?> ffClass = XposedHelpers.findClassIfExists(FF_CLASS, cl);
@@ -175,14 +200,23 @@ public final class MainHook implements IXposedHookLoadPackage {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 if (param.args == null || param.args.length < 1) return;
-                if (!FF_WALLPAPER_STYLE.equals(param.args[0])) return;
-                Object res = param.getResult();
-                String s = (res instanceof String) ? (String) res : "";
-                if (!s.contains("GENWEATHER")) {
-                    String patched = s.isEmpty() ? "GENWEATHER" : (s + ",GENWEATHER");
-                    param.setResult(patched);
-                    if (LOGGED_FF.compareAndSet(false, true)) {
-                        log("SemFloatingFeature " + FF_WALLPAPER_STYLE + " -> " + patched);
+                Object key = param.args[0];
+                if (FF_WALLPAPER_STYLE.equals(key)) {
+                    Object res = param.getResult();
+                    String s = (res instanceof String) ? (String) res : "";
+                    if (!s.contains("GENWEATHER")) {
+                        String patched = s.isEmpty() ? "GENWEATHER" : (s + ",GENWEATHER");
+                        param.setResult(patched);
+                        if (LOGGED_FF.compareAndSet(false, true)) {
+                            log("FloatingFeature WALLPAPER_STYLE -> " + patched);
+                        }
+                    }
+                } else if (FF_TIME_WEATHER.equals(key)) {
+                    // Also unlock S24 / older CHC models where TIME_WEATHER_WALLPAPER is "None" or empty
+                    Object res = param.getResult();
+                    String s = (res instanceof String) ? (String) res : "";
+                    if (s.isEmpty() || "None".equalsIgnoreCase(s)) {
+                        param.setResult("V2");
                     }
                 }
             }
@@ -191,7 +225,7 @@ public final class MainHook implements IXposedHookLoadPackage {
         try { XposedHelpers.findAndHookMethod(ffClass, "getString", String.class, String.class, callback); } catch (Throwable ignored) {}
     }
 
-    private void hookAicoreCapability(ClassLoader cl) {
+    private void hookAicoreCapabilityAuto(ClassLoader cl, List<String> candidates) {
         XC_MethodHook callback = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
@@ -205,14 +239,112 @@ public final class MainHook implements IXposedHookLoadPackage {
                 }
             }
         };
+        if (candidates != null) {
+            for (String clsName : candidates) {
+                Class<?> cls = XposedHelpers.findClassIfExists(clsName, cl);
+                if (cls == null) continue;
+                for (Method m : cls.getDeclaredMethods()) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (Modifier.isStatic(m.getModifiers())
+                            && m.getReturnType() == int.class
+                            && pts.length == 2
+                            && pts[0] == Context.class
+                            && pts[1] == String.class) {
+                        if (hook(cl, clsName, m.getName(), callback, Context.class, String.class)) {
+                            log("auto-hooked AICore: " + clsName + "." + m.getName());
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback for known One UI 8.5 builds if DEX scan was skipped
         if (!hook(cl, "M8.a", "a", callback, Context.class, String.class)) {
             hook(cl, "K8.a", "a", callback, Context.class, String.class);
         }
     }
 
-    private void hookPluginFlag(ClassLoader cl) {
-        Class<?> cls = XposedHelpers.findClassIfExists("h4.L", cl);
-        if (cls == null) return;
+    private void hookPluginFlagAuto(ClassLoader cl, List<String> visionCandidates, List<String> landingCandidates) {
+        boolean hookedAny = false;
+        if (visionCandidates != null) {
+            for (String clsName : visionCandidates) {
+                if (tryHookLandingController(cl, clsName)) {
+                    hookedAny = true;
+                }
+            }
+        }
+        if (!hookedAny && landingCandidates != null) {
+            for (String clsName : landingCandidates) {
+                if (tryHookLandingController(cl, clsName)) {
+                    hookedAny = true;
+                }
+            }
+        }
+        if (!hookedAny) {
+            tryHookLandingController(cl, "h4.L");
+            tryHookLandingController(cl, "f9.p");
+        }
+    }
+
+    private boolean tryHookLandingController(ClassLoader cl, String clsName) {
+        Class<?> cls = XposedHelpers.findClassIfExists(clsName, cl);
+        if (cls == null) return false;
+        // Must have at least one mutable (non-static, non-final) boolean field (visionlvm installed flag)
+        boolean hasMutableBoolField = false;
+        for (Field f : cls.getDeclaredFields()) {
+            int mod = f.getModifiers();
+            if (f.getType() == boolean.class && !Modifier.isStatic(mod) && !Modifier.isFinal(mod)) {
+                hasMutableBoolField = true;
+                break;
+            }
+        }
+        if (!hasMutableBoolField) return false;
+
+        boolean hookedAny = false;
+        for (Method m : cls.getDeclaredMethods()) {
+            Class<?>[] pts = m.getParameterTypes();
+            int mod = m.getModifiers();
+            // 1. One UI 8.5 style: instance void setter(boolean)
+            if (!Modifier.isStatic(mod)
+                    && m.getReturnType() == void.class
+                    && pts.length == 1
+                    && pts[0] == boolean.class) {
+                try {
+                    XposedHelpers.findAndHookMethod(cls, m.getName(), boolean.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.args[0] = Boolean.TRUE;
+                        }
+                    });
+                    hookedAny = true;
+                    log("auto-hooked visionlvm setter: " + clsName + "." + m.getName());
+                } catch (Throwable ignored) {}
+            }
+            // 2. One UI 9.0 (and 8.5) async check: static or instance void check(Context, Consumer<Boolean>)
+            if (m.getReturnType() == void.class
+                    && pts.length == 2
+                    && pts[0] == Context.class
+                    && pts[1] == Consumer.class) {
+                try {
+                    XposedHelpers.findAndHookMethod(cls, m.getName(), Context.class, Consumer.class, new XC_MethodHook() {
+                        @Override
+                        @SuppressWarnings({"unchecked", "rawtypes"})
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args != null && param.args.length >= 2 && param.args[1] instanceof Consumer) {
+                                try {
+                                    ((Consumer) param.args[1]).accept(Boolean.TRUE);
+                                    param.setResult(null);
+                                    log("visionlvm async check -> Boolean.TRUE (" + clsName + "." + m.getName() + ")");
+                                } catch (Throwable ignored) {}
+                            }
+                        }
+                    });
+                    hookedAny = true;
+                    log("auto-hooked visionlvm check: " + clsName + "." + m.getName());
+                } catch (Throwable ignored) {}
+            }
+        }
+
         try {
             XposedBridge.hookAllConstructors(cls, new XC_MethodHook() {
                 @Override
@@ -220,22 +352,19 @@ public final class MainHook implements IXposedHookLoadPackage {
                     pinFlag(param.thisObject);
                 }
             });
+            hookedAny = true;
+            log("auto-hooked visionlvm constructors: " + clsName);
         } catch (Throwable ignored) {}
-        try {
-            XposedHelpers.findAndHookMethod(cls, "b0", boolean.class, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    param.args[0] = Boolean.TRUE;
-                }
-            });
-        } catch (Throwable ignored) {}
+        return hookedAny;
     }
 
     private void pinFlag(Object controller) {
         int changed = 0;
         for (Class<?> c = controller.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
             for (Field f : c.getDeclaredFields()) {
-                if (f.getType() != boolean.class || Modifier.isStatic(f.getModifiers())) continue;
+                int mod = f.getModifiers();
+                // Only pin mutable boolean fields; leave final booleans (e.g. isShopDemo) untouched
+                if (f.getType() != boolean.class || Modifier.isStatic(mod) || Modifier.isFinal(mod)) continue;
                 try {
                     f.setAccessible(true);
                     f.setBoolean(controller, true);
@@ -250,7 +379,7 @@ public final class MainHook implements IXposedHookLoadPackage {
 
     // ==================== AI Watermark Removal Hooks ====================
 
-    private void hookWatermarkRemoval(ClassLoader cl) {
+    private void hookWatermarkRemovalAuto(ClassLoader cl, List<String> watermarkNodeCandidates) {
         XC_MethodHook suppress = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
@@ -259,9 +388,57 @@ public final class MainHook implements IXposedHookLoadPackage {
                 }
             }
         };
-        hook(cl, "a3.b", "c", suppress, Canvas.class, float.class, float.class, float.class);
-        hook(cl, "N2.a", "a", suppress, Canvas.class);
-        hook(cl, "L2.f", "i", suppress, Canvas.class, boolean.class, boolean.class);
+        int hooked = 0;
+        // 1. Discover watermarkGenerator class from unobfuscated WeatherThumbnailRenderer
+        try {
+            Class<?> rendererCls = XposedHelpers.findClassIfExists(
+                    "com.samsung.android.wallpaper.live.weather.effects.provider.WeatherThumbnailRenderer", cl);
+            if (rendererCls != null) {
+                for (Field f : rendererCls.getDeclaredFields()) {
+                    Class<?> ft = f.getType();
+                    if (ft.isPrimitive()) continue;
+                    String fn = ft.getName();
+                    if (fn.startsWith("android.") || fn.startsWith("java.") || fn.startsWith("kotlin.")) continue;
+                    for (Method m : ft.getDeclaredMethods()) {
+                        if (Modifier.isStatic(m.getModifiers()) || m.getReturnType() != void.class) continue;
+                        Class<?>[] pts = m.getParameterTypes();
+                        boolean hasCanvas = false;
+                        for (Class<?> pt : pts) {
+                            if (pt == Canvas.class) { hasCanvas = true; break; }
+                        }
+                        if (hasCanvas) {
+                            Object[] args = new Object[pts.length + 1];
+                            System.arraycopy(pts, 0, args, 0, pts.length);
+                            args[pts.length] = suppress;
+                            try {
+                                XposedHelpers.findAndHookMethod(ft, m.getName(), args);
+                                hooked++;
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                    if (hooked > 0) {
+                        log("auto-hooked watermarkGenerator: " + fn + " (" + hooked + " methods)");
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 2. Discover AiWatermarkNode via DEX string
+        if (watermarkNodeCandidates != null) {
+            for (String clsName : watermarkNodeCandidates) {
+                if (hook(cl, clsName, "a", suppress, Canvas.class)) {
+                    hooked++;
+                    log("auto-hooked AiWatermarkNode: " + clsName + ".a");
+                }
+            }
+        }
+
+        // 3. One UI 8.5 fallbacks
+        if (hooked == 0) {
+            hook(cl, "a3.b", "c", suppress, Canvas.class, float.class, float.class, float.class);
+            hook(cl, "N2.a", "a", suppress, Canvas.class);
+            hook(cl, "L2.f", "i", suppress, Canvas.class, boolean.class, boolean.class);
+        }
     }
 
     // ==================== Weather Classification Helpers ====================
@@ -269,12 +446,8 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static int parseTimePhase(Object weatherTime) {
         if (weatherTime == null) return TIME_DAY;
         String name = weatherTime.toString();
-        if ("EVENING".equals(name) || "NIGHT".equals(name) || "MIDNIGHT".equals(name)) {
-            return TIME_NIGHT;
-        }
-        if ("SUNRISE".equals(name) || "SUNSET".equals(name)) {
-            return TIME_TWILIGHT;
-        }
+        if ("EVENING".equals(name) || "NIGHT".equals(name) || "MIDNIGHT".equals(name)) return TIME_NIGHT;
+        if ("SUNRISE".equals(name) || "SUNSET".equals(name)) return TIME_TWILIGHT;
         return TIME_DAY;
     }
 
@@ -323,11 +496,8 @@ public final class MainHook implements IXposedHookLoadPackage {
         return TIME_DAY;
     }
 
-    // Resolve the pure weather type (independent of time-of-day!)
     private static int resolveWeatherType() {
-        if (cForceMode != WeatherPrefs.MODE_REAL) {
-            return cForceMode;
-        }
+        if (cForceMode != WeatherPrefs.MODE_REAL) return cForceMode;
         int id = sLastWeatherIconId;
         if (isClearIcon(id)) return WeatherPrefs.MODE_SUNNY;
         if (isPartlyCloudyIcon(id)) return WeatherPrefs.MODE_PARTLY_CLOUDY;
@@ -338,13 +508,15 @@ public final class MainHook implements IXposedHookLoadPackage {
         return WeatherPrefs.MODE_STOCK_FOG;
     }
 
-    // ==================== SpriteWallpaper Hooks ====================
+    // ==================== SpriteWallpaper Auto Hooks ====================
 
-    private void hookSpriteWeatherMapping(ClassLoader cl) {
+    private void hookSpriteWeatherMappingAuto(ClassLoader cl, List<String> weatherDataCandidates) {
         String contractName = "com.samsung.android.wallpaper.live.weather.effects.provider.WallpaperInfoContract";
         String effectName = contractName + "$WeatherEffect";
+        String timeName = contractName + "$WeatherTime";
         Class<?> contractCls = XposedHelpers.findClassIfExists(contractName, cl);
         final Class<?> effectCls = XposedHelpers.findClassIfExists(effectName, cl);
+        final Class<?> timeCls = XposedHelpers.findClassIfExists(timeName, cl);
         if (contractCls == null || effectCls == null) return;
         try {
             final Object effFog = Enum.valueOf((Class) effectCls, "FOG");
@@ -359,86 +531,106 @@ public final class MainHook implements IXposedHookLoadPackage {
                             reloadCachedPrefs();
                             int iconId = (Integer) param.args[0];
                             sLastWeatherIconId = iconId;
-
-                            if (cForceMode != WeatherPrefs.MODE_REAL) {
-                                switch (cForceMode) {
-                                    case WeatherPrefs.MODE_RAIN_OUTDOOR:
-                                    case WeatherPrefs.MODE_THUNDERSTORM:
-                                        param.setResult(effRainOutdoor);
-                                        return;
-                                    case WeatherPrefs.MODE_RAIN_INDOOR:
-                                        param.setResult(effRainIndoor);
-                                        return;
-                                    case WeatherPrefs.MODE_SNOW:
-                                        param.setResult(effSnow);
-                                        return;
-                                    default:
-                                        param.setResult(effFog);
-                                        return;
-                                }
-                            }
-
-                            if (isSkyCustomRouted(iconId)) {
-                                param.setResult(effFog);
-                            } else if (isThunderIcon(iconId)) {
-                                param.setResult(effRainOutdoor);
-                            }
+                            applyWeatherOverride(param, effFog, effRainOutdoor, effRainIndoor, effSnow);
                         }
                     });
 
-            // Capture exact sunrise/sunset WeatherTime from CurrentWeatherData (J1.a)
-            Class<?> weatherDataCls = XposedHelpers.findClassIfExists("J1.a", cl);
-            if (weatherDataCls != null) {
-                XposedHelpers.findAndHookMethod(weatherDataCls, "c", new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        reloadCachedPrefs();
-                        try {
-                            Field fd = param.thisObject.getClass().getDeclaredField("d");
-                            fd.setAccessible(true);
-                            sLastWeatherIconId = fd.getInt(param.thisObject);
-                        } catch (Throwable ignored) {}
-                        try {
-                            Object wt = param.thisObject.getClass().getMethod("b").invoke(param.thisObject);
-                            sTimePhase = parseTimePhase(wt);
-                        } catch (Throwable ignored) {}
-
-                        if (cForceMode != WeatherPrefs.MODE_REAL) {
-                            switch (cForceMode) {
-                                case WeatherPrefs.MODE_RAIN_OUTDOOR:
-                                case WeatherPrefs.MODE_THUNDERSTORM:
-                                    param.setResult(effRainOutdoor);
-                                    return;
-                                case WeatherPrefs.MODE_RAIN_INDOOR:
-                                    param.setResult(effRainIndoor);
-                                    return;
-                                case WeatherPrefs.MODE_SNOW:
-                                    param.setResult(effSnow);
-                                    return;
-                                default:
-                                    param.setResult(effFog);
-                                    return;
-                            }
-                        }
-
-                        if (isSkyCustomRouted(sLastWeatherIconId)) {
-                            param.setResult(effFog);
-                        } else if (isThunderIcon(sLastWeatherIconId)) {
-                            param.setResult(effRainOutdoor);
-                        }
+            // Auto-discover CurrentWeatherData class (J1.a in One UI 8.5, may vary in One UI 9)
+            Class<?> weatherDataCls = null;
+            if (weatherDataCandidates != null) {
+                for (String cName : weatherDataCandidates) {
+                    Class<?> c = XposedHelpers.findClassIfExists(cName, cl);
+                    if (c != null && findZeroArgMethodReturning(c, effectCls) != null) {
+                        weatherDataCls = c;
+                        break;
                     }
-                });
+                }
+            }
+            if (weatherDataCls == null) {
+                weatherDataCls = XposedHelpers.findClassIfExists("J1.a", cl);
+            }
+            if (weatherDataCls != null) {
+                Method getEffectMethod = findZeroArgMethodReturning(weatherDataCls, effectCls);
+                final Method getTimeMethod = (timeCls != null) ? findZeroArgMethodReturning(weatherDataCls, timeCls) : null;
+                final Field iconField = findFirstNonStaticIntField(weatherDataCls);
+                if (getEffectMethod != null) {
+                    XposedHelpers.findAndHookMethod(weatherDataCls, getEffectMethod.getName(), new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            reloadCachedPrefs();
+                            if (iconField != null) {
+                                try { sLastWeatherIconId = iconField.getInt(param.thisObject); } catch (Throwable ignored) {}
+                            }
+                            if (getTimeMethod != null) {
+                                try { sTimePhase = parseTimePhase(getTimeMethod.invoke(param.thisObject)); } catch (Throwable ignored) {}
+                            }
+                            applyWeatherOverride(param, effFog, effRainOutdoor, effRainIndoor, effSnow);
+                        }
+                    });
+                    log("auto-hooked CurrentWeatherData: " + weatherDataCls.getName() + "." + getEffectMethod.getName());
+                }
             }
         } catch (Throwable t) {
             log("hook convertToWeatherEffect failed: " + t);
         }
     }
 
-    private void hookSpriteOutdoorGuard(ClassLoader cl) {
-        Class<?> engineCls = XposedHelpers.findClassIfExists("a3.s", cl);
+    private void applyWeatherOverride(XC_MethodHook.MethodHookParam param,
+                                      Object effFog, Object effRainOutdoor, Object effRainIndoor, Object effSnow) {
+        if (cForceMode != WeatherPrefs.MODE_REAL) {
+            switch (cForceMode) {
+                case WeatherPrefs.MODE_RAIN_OUTDOOR:
+                case WeatherPrefs.MODE_THUNDERSTORM:
+                    param.setResult(effRainOutdoor);
+                    return;
+                case WeatherPrefs.MODE_RAIN_INDOOR:
+                    param.setResult(effRainIndoor);
+                    return;
+                case WeatherPrefs.MODE_SNOW:
+                    param.setResult(effSnow);
+                    return;
+                default:
+                    param.setResult(effFog);
+                    return;
+            }
+        }
+        if (isSkyCustomRouted(sLastWeatherIconId)) {
+            param.setResult(effFog);
+        } else if (isThunderIcon(sLastWeatherIconId)) {
+            param.setResult(effRainOutdoor);
+        }
+    }
+
+    private void hookSpriteOutdoorGuardAuto(ClassLoader cl,
+                                            List<String> engineCandidates,
+                                            List<String> engineCandidatesV9,
+                                            List<String> fogCandidates) {
         String effectName = "com.samsung.android.wallpaper.live.weather.effects.provider.WallpaperInfoContract$WeatherEffect";
         Class<?> effectCls = XposedHelpers.findClassIfExists(effectName, cl);
-        if (engineCls == null || effectCls == null) return;
+        if (effectCls == null) return;
+
+        Class<?> engineCls = null;
+        Method targetMethod = null;
+        List<?>[] candidateLists = new List<?>[] { engineCandidates, engineCandidatesV9, fogCandidates };
+        for (List<?> list : candidateLists) {
+            if (list == null || targetMethod != null) continue;
+            for (Object obj : list) {
+                String cName = (String) obj;
+                Class<?> c = XposedHelpers.findClassIfExists(cName, cl);
+                Method m = findCreateWeatherEffectMethod(c, effectCls);
+                if (m != null) { engineCls = c; targetMethod = m; break; }
+            }
+        }
+        if (targetMethod == null) {
+            engineCls = XposedHelpers.findClassIfExists("a3.s", cl);
+            targetMethod = findCreateWeatherEffectMethod(engineCls, effectCls);
+        }
+        if (targetMethod == null) {
+            engineCls = XposedHelpers.findClassIfExists("u3.p", cl);
+            targetMethod = findCreateWeatherEffectMethod(engineCls, effectCls);
+        }
+        if (engineCls == null || targetMethod == null) return;
+
         try {
             final Object effFog = Enum.valueOf((Class) effectCls, "FOG");
             final Object effSunny = Enum.valueOf((Class) effectCls, "SUNNY");
@@ -448,16 +640,13 @@ public final class MainHook implements IXposedHookLoadPackage {
             final Object effSnow = Enum.valueOf((Class) effectCls, "SNOW");
 
             XposedHelpers.findAndHookMethod(
-                    engineCls, "l",
+                    engineCls, targetMethod.getName(),
                     Bitmap.class, Bitmap.class, Rect.class, effectCls,
                     boolean.class, boolean.class, boolean.class, boolean.class,
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
                             reloadCachedPrefs();
-
-                            // DIRECT cold-start override so "Apply & Refresh" takes effect INSTANTLY
-                            // even when SpriteWallpaper restores a stale cached WeatherEffect from disk!
                             if (cForceMode != WeatherPrefs.MODE_REAL) {
                                 switch (cForceMode) {
                                     case WeatherPrefs.MODE_RAIN_OUTDOOR:
@@ -478,9 +667,7 @@ public final class MainHook implements IXposedHookLoadPackage {
                                         return;
                                 }
                             }
-
                             Object eff = param.args[3];
-                            // If cold-started with cached SUNNY, route through our safe unified sky pipeline
                             if (eff == effSunny) {
                                 if (sLastWeatherIconId < 0) sLastWeatherIconId = ICON_SUNNY;
                                 param.args[3] = effFog;
@@ -502,52 +689,52 @@ public final class MainHook implements IXposedHookLoadPackage {
                             }
                         }
                     });
+            log("auto-hooked createWeatherEffect: " + engineCls.getName() + "." + targetMethod.getName());
         } catch (Throwable t) {
-            log("hook a3.s.l failed: " + t);
+            log("hook createWeatherEffect failed: " + t);
         }
     }
 
-    private void hookSpriteShaderLoader(ClassLoader cl) {
+    private void hookSpriteShaderLoaderAuto(ClassLoader cl, List<String> loaderCandidates) {
         if (Build.VERSION.SDK_INT < 33) return;
-        Class<?> loaderCls = XposedHelpers.findClassIfExists("E0.f", cl);
-        if (loaderCls == null) return;
-        try {
-            Method target = null;
-            for (Method m : loaderCls.getDeclaredMethods()) {
-                if (Modifier.isStatic(m.getModifiers())
-                        && m.getReturnType() == RuntimeShader.class
-                        && m.getParameterTypes().length == 2
-                        && m.getParameterTypes()[0] == AssetManager.class
-                        && m.getParameterTypes()[1] == String.class) {
-                    target = m;
-                    break;
-                }
+        Class<?> loaderCls = null;
+        Method target = null;
+        if (loaderCandidates != null) {
+            for (String cName : loaderCandidates) {
+                Class<?> c = XposedHelpers.findClassIfExists(cName, cl);
+                Method m = findShaderLoaderMethod(c);
+                if (m != null) { loaderCls = c; target = m; break; }
             }
-            if (target == null) return;
+        }
+        if (target == null) {
+            loaderCls = XposedHelpers.findClassIfExists("E0.f", cl);
+            target = findShaderLoaderMethod(loaderCls);
+        }
+        if (loaderCls == null || target == null) return;
+
+        try {
             XposedHelpers.findAndHookMethod(loaderCls, target.getName(), AssetManager.class, String.class,
                     new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
                             String path = (String) param.args[1];
                             AssetManager am = (AssetManager) param.args[0];
-
                             if ("shaders/rain_effect.agsl".equals(path)) {
                                 handleRainShaderPatch(param, am, path);
-                                return;
-                            }
-                            if ("shaders/snow_effect.agsl".equals(path)) {
+                            } else if ("shaders/snow_effect.agsl".equals(path)) {
                                 handleSnowShaderPatch(param, am, path);
-                                return;
-                            }
-                            if ("shaders/fog_effect.agsl".equals(path)) {
+                            } else if ("shaders/fog_effect.agsl".equals(path)) {
                                 handleSkyCustomShader(param);
                             }
                         }
                     });
+            log("auto-hooked shader loader: " + loaderCls.getName() + "." + target.getName());
         } catch (Throwable t) {
-            log("hook E0.f shader loader failed: " + t);
+            log("hook shader loader failed: " + t);
         }
     }
+
+    // ==================== Shader Patching & Climate Composition ====================
 
     private void handleRainShaderPatch(XC_MethodHook.MethodHookParam param, AssetManager am, String path) {
         reloadCachedPrefs();
@@ -563,20 +750,12 @@ public final class MainHook implements IXposedHookLoadPackage {
         float nightDk = 0.0f;
         float twilightAmt = 0.0f;
         if (cRainSnowAtmo) {
-            if (isThunder || tier == 2) {
-                overcastDim = 0.42f;
-            } else if (tier == 1) {
-                overcastDim = 0.18f;
-            } else if (phase == TIME_TWILIGHT) {
-                twilightAmt = 0.55f; // light rain at twilight gets subtle warm dusk
-            }
-            if (phase == TIME_NIGHT) {
-                nightDk = cMoonDarkness * 0.85f;
-            }
+            if (isThunder || tier == 2) overcastDim = 0.42f;
+            else if (tier == 1) overcastDim = 0.18f;
+            else if (phase == TIME_TWILIGHT) twilightAmt = 0.55f;
+            if (phase == TIME_NIGHT) nightDk = cMoonDarkness * 0.85f;
         }
-        if (!patchGlassCount && overcastDim <= 0.01f && nightDk <= 0.01f && twilightAmt <= 0.01f && !isThunder) {
-            return;
-        }
+        if (!patchGlassCount && overcastDim <= 0.01f && nightDk <= 0.01f && twilightAmt <= 0.01f && !isThunder) return;
         try {
             String src = loadAndExpandAgsl(am, path);
             if (patchGlassCount) {
@@ -653,7 +832,6 @@ public final class MainHook implements IXposedHookLoadPackage {
                         cMoonSpeed, nightDk, 0.0f);
                 break;
             case WeatherPrefs.MODE_PARTLY_CLOUDY:
-                // 白天=白云半遮太阳；黄昏=晚霞云半遮夕阳；夜晚=夜云半遮月亮+微星
                 customSrc = CustomWeatherShaders.buildUnifiedSkyAgsl(
                         celestial,
                         cCloudyOpacity * 0.75f,
@@ -664,18 +842,16 @@ public final class MainHook implements IXposedHookLoadPackage {
                         cMoonSpeed, nightDk, isNight ? 0.0f : 0.08f);
                 break;
             case WeatherPrefs.MODE_CLOUDY:
-                // 白天=银白云层+微降亮；黄昏=火烧云；夜晚=深蓝夜云半遮月亮
                 customSrc = CustomWeatherShaders.buildUnifiedSkyAgsl(
                         celestial,
                         Math.min(0.95f, cCloudyOpacity * 1.05f),
-                        isNight ? 0.90f : (isTwilight ? 0.35f : 0.35f),
+                        isNight ? 0.90f : 0.35f,
                         cCloudySpeed, cCloudySkyHeight + 0.06f,
                         cMoonGlow * (isTwilight ? 0.85f : 0.65f),
                         isNight ? cMoonStars * 0.35f : 0.0f,
                         cMoonSpeed, nightDk, isNight ? 0.0f : (isTwilight ? 0.12f : 0.25f));
                 break;
             case WeatherPrefs.MODE_OVERCAST:
-                // 阴天：白天/黄昏=厚重乌云+压暗（不违和）；夜晚=深邃黑云+暗化（无星月）
                 customSrc = CustomWeatherShaders.buildUnifiedSkyAgsl(
                         0,
                         Math.min(0.98f, cCloudyOpacity * 1.30f),
@@ -703,7 +879,7 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    // ==================== Rain & Snow Tier & Uniform Tuning ====================
+    // ==================== Rain & Snow Uniform Tuning ====================
 
     private static int getRainTier() {
         if (cForceMode == WeatherPrefs.MODE_THUNDERSTORM) return 2;
@@ -813,7 +989,65 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    // ==================== Utilities ====================
+    // ==================== Reflection Helpers ====================
+
+    private static Method findZeroArgMethodReturning(Class<?> cls, Class<?> retType) {
+        if (cls == null || retType == null) return null;
+        for (Method m : cls.getDeclaredMethods()) {
+            if (!Modifier.isStatic(m.getModifiers())
+                    && m.getParameterTypes().length == 0
+                    && m.getReturnType() == retType) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static Field findFirstNonStaticIntField(Class<?> cls) {
+        if (cls == null) return null;
+        for (Field f : cls.getDeclaredFields()) {
+            if (!Modifier.isStatic(f.getModifiers()) && f.getType() == int.class) {
+                f.setAccessible(true);
+                return f;
+            }
+        }
+        return null;
+    }
+
+    private static Method findCreateWeatherEffectMethod(Class<?> cls, Class<?> effectCls) {
+        if (cls == null || effectCls == null) return null;
+        for (Method m : cls.getDeclaredMethods()) {
+            Class<?>[] pts = m.getParameterTypes();
+            if (!Modifier.isStatic(m.getModifiers())
+                    && pts.length == 8
+                    && pts[0] == Bitmap.class
+                    && pts[1] == Bitmap.class
+                    && pts[2] == Rect.class
+                    && pts[3] == effectCls
+                    && pts[4] == boolean.class
+                    && pts[5] == boolean.class
+                    && pts[6] == boolean.class
+                    && pts[7] == boolean.class) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static Method findShaderLoaderMethod(Class<?> cls) {
+        if (cls == null) return null;
+        for (Method m : cls.getDeclaredMethods()) {
+            Class<?>[] pts = m.getParameterTypes();
+            if (Modifier.isStatic(m.getModifiers())
+                    && m.getReturnType() == RuntimeShader.class
+                    && pts.length == 2
+                    && pts[0] == AssetManager.class
+                    && pts[1] == String.class) {
+                return m;
+            }
+        }
+        return null;
+    }
 
     private static final Pattern INCLUDE_PATTERN = Pattern.compile("[ \\t]*#include +\"([\\w\\d./]+)\"");
 

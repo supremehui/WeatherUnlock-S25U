@@ -1,11 +1,17 @@
 package com.weatherunlock;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
@@ -13,6 +19,7 @@ import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -20,16 +27,26 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.lang.reflect.Method;
 import java.util.Locale;
 
 /**
- * WeatherUnlock S25U v2.0 UI:
- * Full realistic day/sunset/night climate composition + lightning + AI watermark removal.
+ * WeatherUnlock v3.0 Universal UI:
+ * - Adaptive Light/Dark One UI theme
+ * - Top Status & Diagnostics card with one-tap Copy Diagnostic Report
+ * - Floating bottom bar (Reset + Apply & Refresh) always accessible without scrolling
  */
 public final class MainActivity extends Activity {
 
+    private static final String PKG_DRESSROOM = "com.samsung.android.app.dressroom";
+    private static final String PKG_SPRITE = "com.samsung.android.wallpaper.live";
+
     private SharedPreferences prefs;
     private boolean worldReadableOk = false;
+    private boolean isDark = false;
+
+    // Theme palette
+    private int cBg, cCard, cTextPrimary, cTextSecondary, cAccent, cAccentBg, cResetBg, cResetText, cBarBg, cDivider;
 
     @SuppressWarnings("deprecation")
     private SharedPreferences openPrefs() {
@@ -45,48 +62,176 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        int nightFlags = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        isDark = (nightFlags == Configuration.UI_MODE_NIGHT_YES);
+        setTheme(isDark ? android.R.style.Theme_Material_NoActionBar : android.R.style.Theme_Material_Light_NoActionBar);
         super.onCreate(savedInstanceState);
+        initPalette();
         prefs = openPrefs();
         buildUi();
+    }
+
+    private void initPalette() {
+        if (isDark) {
+            cBg = Color.parseColor("#0B0F1A");
+            cCard = Color.parseColor("#161D2F");
+            cTextPrimary = Color.parseColor("#F3F4F6");
+            cTextSecondary = Color.parseColor("#9CA3AF");
+            cAccent = Color.parseColor("#60A5FA");
+            cAccentBg = Color.parseColor("#2563EB");
+            cResetBg = Color.parseColor("#243047");
+            cResetText = Color.parseColor("#E5E7EB");
+            cBarBg = Color.parseColor("#111726");
+            cDivider = Color.parseColor("#253047");
+        } else {
+            cBg = Color.parseColor("#F3F5F9");
+            cCard = Color.parseColor("#FFFFFF");
+            cTextPrimary = Color.parseColor("#111827");
+            cTextSecondary = Color.parseColor("#6B7280");
+            cAccent = Color.parseColor("#2563EB");
+            cAccentBg = Color.parseColor("#2563EB");
+            cResetBg = Color.parseColor("#E5E7EB");
+            cResetText = Color.parseColor("#1F2937");
+            cBarBg = Color.parseColor("#FFFFFF");
+            cDivider = Color.parseColor("#E5E7EB");
+        }
     }
 
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
+    private static String getSystemProp(String key, String def) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Method get = sp.getMethod("get", String.class, String.class);
+            String v = (String) get.invoke(null, key, def);
+            return (v == null || v.isEmpty()) ? def : v;
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    private String getPkgVersion(String pkg) {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(pkg, 0);
+            return pi.versionName + " (" + pi.getLongVersionCode() + ")";
+        } catch (PackageManager.NameNotFoundException e) {
+            return "未安装";
+        } catch (Throwable t) {
+            return "未知";
+        }
+    }
+
+    private String formatOneUiVersion() {
+        String raw = getSystemProp("ro.build.version.oneui", "");
+        if (raw.isEmpty()) return "未知";
+        try {
+            int v = Integer.parseInt(raw);
+            int major = v / 10000;
+            int minor = (v % 10000) / 100;
+            return "One UI " + major + "." + minor + " (" + raw + ")";
+        } catch (Throwable t) {
+            return raw;
+        }
+    }
+
+    private String buildDiagReport() {
+        String model = Build.MODEL;
+        String oneUi = formatOneUiVersion();
+        String csc = getSystemProp("ro.csc.sales_code", "unknown");
+        String androidVer = Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")";
+        String dressVer = getPkgVersion(PKG_DRESSROOM);
+        String spriteVer = getPkgVersion(PKG_SPRITE);
+        int mode = prefs.getInt(WeatherPrefs.KEY_FORCE_MODE, WeatherPrefs.MODE_REAL);
+        int time = prefs.getInt(WeatherPrefs.KEY_FORCE_TIME, WeatherPrefs.TIME_AUTO);
+        return "=== WeatherUnlock v3.1 诊断报告 ===\n"
+                + "LSPosed 跨进程配置: " + (worldReadableOk ? "已激活" : "未激活") + "\n"
+                + "机型: " + model + " | CSC: " + csc + "\n"
+                + "系统: " + oneUi + " | Android " + androidVer + "\n"
+                + "DressRoom: " + dressVer + "\n"
+                + "SpriteWallpaper: " + spriteVer + "\n"
+                + "当前设置: weatherMode=" + mode + ", timeMode=" + time
+                + ", hideWm=" + prefs.getBoolean(WeatherPrefs.KEY_HIDE_WATERMARK, WeatherPrefs.DEF_HIDE_WATERMARK);
+    }
+
     private void buildUi() {
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setBackgroundColor(cBg);
+        outer.setFitsSystemWindows(true);
+
+        // Scrollable content area (weight = 1)
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Color.parseColor("#F5F7FA"));
-        scroll.setFitsSystemWindows(true);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        outer.addView(scroll);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(20), dp(16), dp(32));
+        root.setPadding(dp(16), dp(18), dp(16), dp(20));
         scroll.addView(root);
 
         // Header
         TextView title = new TextView(this);
-        title.setText("WeatherUnlock S25U v2.2");
-        title.setTextSize(22);
+        title.setText("WeatherUnlock v3.1");
+        title.setTextSize(23);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(Color.parseColor("#111827"));
+        title.setTextColor(cTextPrimary);
         root.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText(worldReadableOk
-                ? "全气候实景联动 · 日出日落自动昼夜 · 雷电闪电 · 去AI水印"
-                : "提示：请在 LSPosed 中启用本模块后重新打开，以激活跨进程参数读取");
+        sub.setText("通用自动适配版 · One UI 8 / 8.5 / 9 全气候实景引擎");
         sub.setTextSize(13);
-        sub.setTextColor(worldReadableOk ? Color.parseColor("#059669") : Color.parseColor("#D97706"));
-        sub.setPadding(0, dp(4), 0, dp(14));
+        sub.setTextColor(cTextSecondary);
+        sub.setPadding(0, dp(3), 0, dp(14));
         root.addView(sub);
 
-        // Card 1: Preview / Force Weather Mode + Global Toggles
+        // Card 0: Diagnostics & Status Card
+        LinearLayout cardDiag = makeCard(root, "运行状态与环境诊断");
+        TextView tvStatus = new TextView(this);
+        tvStatus.setText(worldReadableOk
+                ? "✅ LSPosed 跨进程配置已激活（DEX 自动特征扫描已就绪）"
+                : "⚠️ 未在 LSPosed 中启用本模块，请启用并勾选 DressRoom 与 SpriteWallpaper 后重开本页");
+        tvStatus.setTextSize(13);
+        tvStatus.setTypeface(Typeface.DEFAULT_BOLD);
+        tvStatus.setTextColor(worldReadableOk ? Color.parseColor("#10B981") : Color.parseColor("#F59E0B"));
+        tvStatus.setPadding(0, 0, 0, dp(8));
+        cardDiag.addView(tvStatus);
+
+        TextView tvEnv = new TextView(this);
+        String envSummary = String.format(Locale.US,
+                "机型：%s (%s) · %s\nDressRoom：%s\nSpriteWallpaper：%s",
+                Build.MODEL,
+                getSystemProp("ro.csc.sales_code", "?"),
+                formatOneUiVersion(),
+                getPkgVersion(PKG_DRESSROOM),
+                getPkgVersion(PKG_SPRITE));
+        tvEnv.setText(envSummary);
+        tvEnv.setTextSize(12);
+        tvEnv.setTextColor(cTextSecondary);
+        tvEnv.setLineSpacing(dp(3), 1f);
+        tvEnv.setPadding(0, 0, 0, dp(10));
+        cardDiag.addView(tvEnv);
+
+        Button btnCopyDiag = makeButton("一键复制诊断报告（反馈排查用）", cResetBg, cResetText);
+        btnCopyDiag.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(40)));
+        btnCopyDiag.setOnClickListener(v -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("WeatherUnlockDiag", buildDiagReport()));
+                Toast.makeText(this, "诊断报告已复制到剪贴板", Toast.LENGTH_SHORT).show();
+            }
+        });
+        cardDiag.addView(btnCopyDiag);
+
+        // Card 1: 2D Weather x Time Mode + Global Toggles
         LinearLayout cardMode = makeCard(root, "场景模式与全局开关");
         TextView modeHint = new TextView(this);
-        modeHint.setText("日常保持「跟随真实天气」，会根据三星天气的实时天气和当地日出/日落时间自动切换所有昼夜场景。");
+        modeHint.setText("日常保持两项均为第 1 项，将根据三星天气与当地日出/日落全自动切换。");
         modeHint.setTextSize(12);
-        modeHint.setTextColor(Color.parseColor("#6B7280"));
+        modeHint.setTextColor(cTextSecondary);
         modeHint.setPadding(0, 0, 0, dp(8));
         cardMode.addView(modeHint);
 
@@ -104,18 +249,10 @@ public final class MainActivity extends Activity {
                 "天气：雷阵雨（暴雨 + 闪电脉冲）",
                 "天气：下雪"
         };
-        TextView wLabel = new TextView(this);
-        wLabel.setText("维度 1：天气类型");
-        wLabel.setTextSize(13);
-        wLabel.setTextColor(Color.parseColor("#374151"));
-        cardMode.addView(wLabel);
+        addFieldLabel(cardMode, "维度 1：天气类型");
         addSpinner(cardMode, modeLabels, WeatherPrefs.KEY_FORCE_MODE, WeatherPrefs.MODE_REAL);
 
-        TextView tLabel = new TextView(this);
-        tLabel.setText("维度 2：昼夜时段（可与任意天气自由组合）");
-        tLabel.setTextSize(13);
-        tLabel.setTextColor(Color.parseColor("#374151"));
-        cardMode.addView(tLabel);
+        addFieldLabel(cardMode, "维度 2：昼夜时段（可与任意天气自由组合）");
         addSpinner(cardMode, new String[]{
                 "跟随真实日出/日落自动切换（默认）",
                 "强制时段：白天",
@@ -148,26 +285,16 @@ public final class MainActivity extends Activity {
         addSlider(cardCloudy, "天空覆盖高度", WeatherPrefs.KEY_CLOUDY_SKY_HEIGHT,
                 WeatherPrefs.DEF_CLOUDY_SKY_HEIGHT, 0.35f, 1.00f, "");
 
-        // Card 4: Rain (Native + Glass + Lightning)
+        // Card 4: Rain
         LinearLayout cardRain = makeCard(root, "下雨 / 雷阵雨特效参数（自动同步小/中/大雨）");
-        TextView glassLabel = new TextView(this);
-        glassLabel.setText("雨滴样式（室内玻璃雨滴 / 室外下落雨滴）");
-        glassLabel.setTextSize(13);
-        glassLabel.setTextColor(Color.parseColor("#374151"));
-        glassLabel.setPadding(0, 0, 0, dp(4));
-        cardRain.addView(glassLabel);
+        addFieldLabel(cardRain, "雨滴样式（室内玻璃雨滴 / 室外下落雨滴）");
         addSpinner(cardRain, new String[]{
                 "跟随系统自动判断（默认）",
                 "始终使用：室外下落雨滴",
                 "始终使用：玻璃窗滑落雨滴"
         }, WeatherPrefs.KEY_RAIN_GLASS_MODE, WeatherPrefs.RAIN_GLASS_AUTO);
 
-        TextView dripLabel = new TextView(this);
-        dripLabel.setText("玻璃滑落水珠大小档位");
-        dripLabel.setTextSize(13);
-        dripLabel.setTextColor(Color.parseColor("#374151"));
-        dripLabel.setPadding(0, dp(2), 0, dp(4));
-        cardRain.addView(dripLabel);
+        addFieldLabel(cardRain, "玻璃滑落水珠大小档位");
         addSpinner(cardRain, new String[]{
                 "自动随雨量分档（小/中/大）",
                 "细腻小水珠（档位 0）",
@@ -213,37 +340,52 @@ public final class MainActivity extends Activity {
         addSlider(cardWind, "空气尘粒数量", WeatherPrefs.KEY_WIND_MOTES,
                 WeatherPrefs.DEF_WIND_MOTES, 0.00f, 1.00f, "");
 
-        // Action buttons
-        LinearLayout btnRow = new LinearLayout(this);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        btnRow.setPadding(0, dp(8), 0, 0);
-        root.addView(btnRow);
+        // Persistent Floating Bottom Action Bar
+        View divider = new View(this);
+        divider.setBackgroundColor(cDivider);
+        divider.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+        outer.addView(divider);
 
-        Button btnReset = makeButton("恢复默认", "#E5E7EB", "#1F2937");
-        LinearLayout.LayoutParams lpReset = new LinearLayout.LayoutParams(0, dp(48), 1f);
-        lpReset.setMargins(0, 0, dp(8), 0);
+        LinearLayout bottomBar = new LinearLayout(this);
+        bottomBar.setOrientation(LinearLayout.HORIZONTAL);
+        bottomBar.setBackgroundColor(cBarBg);
+        bottomBar.setPadding(dp(16), dp(10), dp(16), dp(12));
+        outer.addView(bottomBar);
+
+        Button btnReset = makeButton("恢复默认", cResetBg, cResetText);
+        LinearLayout.LayoutParams lpReset = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        lpReset.setMargins(0, 0, dp(10), 0);
         btnReset.setLayoutParams(lpReset);
         btnReset.setOnClickListener(v -> {
-            prefs.edit().clear().apply();
+            prefs.edit().clear().commit();
             Toast.makeText(this, "已恢复默认参数", Toast.LENGTH_SHORT).show();
             buildUi();
         });
-        btnRow.addView(btnReset);
+        bottomBar.addView(btnReset);
 
-        Button btnApply = makeButton("应用并刷新壁纸", "#2563EB", "#FFFFFF");
-        LinearLayout.LayoutParams lpApply = new LinearLayout.LayoutParams(0, dp(48), 1.6f);
+        Button btnApply = makeButton("应用并刷新壁纸", cAccentBg, Color.WHITE);
+        LinearLayout.LayoutParams lpApply = new LinearLayout.LayoutParams(0, dp(46), 1.8f);
         btnApply.setLayoutParams(lpApply);
         btnApply.setOnClickListener(v -> refreshWallpaper());
-        btnRow.addView(btnApply);
+        bottomBar.addView(btnApply);
 
-        setContentView(scroll);
+        setContentView(outer);
+    }
+
+    private void addFieldLabel(LinearLayout parent, String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(13);
+        tv.setTextColor(cTextPrimary);
+        tv.setPadding(0, dp(2), 0, dp(4));
+        parent.addView(tv);
     }
 
     private void addCheckBox(LinearLayout parent, String label, final String key, boolean defVal) {
         CheckBox cb = new CheckBox(this);
         cb.setText(label);
         cb.setTextSize(13);
-        cb.setTextColor(Color.parseColor("#1F2937"));
+        cb.setTextColor(cTextPrimary);
         cb.setChecked(prefs.getBoolean(key, defVal));
         cb.setOnCheckedChangeListener((buttonView, isChecked) -> prefs.edit().putBoolean(key, isChecked).apply());
         parent.addView(cb);
@@ -260,6 +402,9 @@ public final class MainActivity extends Activity {
         spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> p, View view, int pos, long id) {
+                if (view instanceof TextView) {
+                    ((TextView) view).setTextColor(cTextPrimary);
+                }
                 prefs.edit().putInt(key, pos).apply();
             }
 
@@ -278,8 +423,8 @@ public final class MainActivity extends Activity {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(14), dp(12), dp(14), dp(12));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.WHITE);
-        bg.setCornerRadius(dp(14));
+        bg.setColor(cCard);
+        bg.setCornerRadius(dp(16));
         card.setBackground(bg);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -290,7 +435,7 @@ public final class MainActivity extends Activity {
         header.setText(headerText);
         header.setTextSize(15);
         header.setTypeface(Typeface.DEFAULT_BOLD);
-        header.setTextColor(Color.parseColor("#111827"));
+        header.setTextColor(cTextPrimary);
         header.setPadding(0, 0, 0, dp(8));
         card.addView(header);
 
@@ -307,7 +452,7 @@ public final class MainActivity extends Activity {
         TextView tvLabel = new TextView(this);
         tvLabel.setText(label);
         tvLabel.setTextSize(13);
-        tvLabel.setTextColor(Color.parseColor("#374151"));
+        tvLabel.setTextColor(cTextSecondary);
         tvLabel.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         row.addView(tvLabel);
 
@@ -316,7 +461,7 @@ public final class MainActivity extends Activity {
         tvVal.setText(String.format(Locale.US, "%.2f%s", curVal, suffix));
         tvVal.setTextSize(13);
         tvVal.setTypeface(Typeface.MONOSPACE);
-        tvVal.setTextColor(Color.parseColor("#2563EB"));
+        tvVal.setTextColor(cAccent);
         row.addView(tvVal);
 
         parent.addView(row);
@@ -345,21 +490,20 @@ public final class MainActivity extends Activity {
         parent.addView(sb);
     }
 
-    private Button makeButton(String text, String bgHex, String textHex) {
+    private Button makeButton(String text, int bgColor, int textColor) {
         Button btn = new Button(this);
         btn.setText(text);
-        btn.setTextColor(Color.parseColor(textHex));
+        btn.setTextColor(textColor);
         btn.setTextSize(14);
         btn.setAllCaps(false);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor(bgHex));
+        bg.setColor(bgColor);
         bg.setCornerRadius(dp(12));
         btn.setBackground(bg);
         return btn;
     }
 
     private void refreshWallpaper() {
-        // Synchronously flush SharedPreferences to disk BEFORE restarting SpriteWallpaper!
         prefs.edit().putLong("_last_flush_ts", System.currentTimeMillis()).commit();
         new Thread(() -> {
             boolean ok = false;

@@ -10,6 +10,7 @@ public final class XC_LoadPackage {
         public String packageName;
         public ClassLoader classLoader;
         public String processName;
+        public android.content.pm.ApplicationInfo appInfo;
         public boolean isFirstApplication;
     }
 }

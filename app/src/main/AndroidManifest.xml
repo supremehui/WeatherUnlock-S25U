@@ -1,12 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.weatherunlock"
-    android:versionCode="22"
-    android:versionName="2.2-S25U-2D">
+    android:versionCode="31"
+    android:versionName="3.1-Universal">
 
     <uses-sdk
         android:minSdkVersion="26"
         android:targetSdkVersion="35" />
+
+    <queries>
+        <package android:name="com.samsung.android.app.dressroom" />
+        <package android:name="com.samsung.android.wallpaper.live" />
+    </queries>
 
     <application
         android:allowBackup="false"
