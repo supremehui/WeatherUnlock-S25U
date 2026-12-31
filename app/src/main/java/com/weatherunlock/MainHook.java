@@ -4,6 +4,10 @@ import android.content.Context;
 import android.content.res.AssetManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
+import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RuntimeShader;
 import android.os.Build;
@@ -57,6 +61,7 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static final String STR_AGSL_INCLUDE = "[ \\t]*#include +\"([\\w\\d./]+)\"";
     private static final String STR_FOG_SHADER = "shaders/fog_effect.agsl";
     private static final String STR_AI_WATERMARK_NODE = "AiWatermarkNode";
+    private static final String STR_FOG_EFFECT = "FogEffect";
 
     // WeatherIcon constants
     private static final int ICON_SUNNY = 0;
@@ -99,6 +104,14 @@ public final class MainHook implements IXposedHookLoadPackage {
 
     private static volatile int sLastWeatherIconId = -1;
     private static volatile int sTimePhase = -1;
+    private static volatile long sSunriseMs = -1L;
+    private static volatile long sSunsetMs = -1L;
+    private static final long ARC_UPDATE_INTERVAL_MS = 30L * 60L * 1000L; // 30 minutes, wake-only (zero background wakeups)
+    private static volatile Bitmap sFgCutout = null;
+    private static volatile boolean sFgCutoutValid = false;
+    private static volatile float[] sAutoDetectedRidge = null;
+    private static volatile RuntimeShader sActiveSkyShader = null;
+    private static volatile long sLastArcUpdateMs = 0L;
     private static XSharedPreferences sPrefs;
 
     // In-memory cached preferences (zero disk IO on per-frame render hot path)
@@ -129,6 +142,29 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static volatile float cMoonGlow = WeatherPrefs.DEF_MOON_GLOW;
     private static volatile float cMoonStars = WeatherPrefs.DEF_MOON_STARS;
     private static volatile float cMoonSpeed = WeatherPrefs.DEF_MOON_SPEED;
+    private static volatile boolean cArcEnabled = WeatherPrefs.DEF_ARC_ENABLED;
+    private static volatile boolean cMoonSeparateArc = WeatherPrefs.DEF_MOON_SEPARATE_ARC;
+    private static volatile float cSunSx = WeatherPrefs.DEF_ARC_START_X;
+    private static volatile float cSunSy = WeatherPrefs.DEF_ARC_START_Y;
+    private static volatile float cSunPx = WeatherPrefs.DEF_ARC_PEAK_X;
+    private static volatile float cSunPy = WeatherPrefs.DEF_ARC_PEAK_Y;
+    private static volatile float cSunEx = WeatherPrefs.DEF_ARC_END_X;
+    private static volatile float cSunEy = WeatherPrefs.DEF_ARC_END_Y;
+    private static volatile float cMoonSx = WeatherPrefs.DEF_ARC_START_X;
+    private static volatile float cMoonSy = WeatherPrefs.DEF_ARC_START_Y;
+    private static volatile float cMoonPx = WeatherPrefs.DEF_ARC_PEAK_X;
+    private static volatile float cMoonPy = WeatherPrefs.DEF_ARC_PEAK_Y;
+    private static volatile float cMoonEx = WeatherPrefs.DEF_ARC_END_X;
+    private static volatile float cMoonEy = WeatherPrefs.DEF_ARC_END_Y;
+    private static volatile float cCelestialScale = WeatherPrefs.DEF_CELESTIAL_SCALE;
+    private static volatile int cOcclusionMode = WeatherPrefs.DEF_OCCLUSION_MODE;
+    private static volatile float cHorizonY = WeatherPrefs.DEF_HORIZON_Y;
+    private static volatile float cAutoSkySens = WeatherPrefs.DEF_AUTO_SKY_SENS;
+    private static volatile float[] cRidgeCurve = null;
+    private static volatile boolean cLunarAuto = WeatherPrefs.DEF_LUNAR_AUTO;
+    private static volatile int cLunarManualDay = WeatherPrefs.DEF_LUNAR_MANUAL_DAY;
+    private static volatile boolean cLockPreviewProgress = WeatherPrefs.DEF_LOCK_PREVIEW_PROGRESS;
+    private static volatile float cPreviewProgress = WeatherPrefs.DEF_PREVIEW_PROGRESS;
 
     private static synchronized void reloadCachedPrefs() {
         if (sPrefs == null) {
@@ -162,6 +198,29 @@ public final class MainHook implements IXposedHookLoadPackage {
         cMoonGlow = sPrefs.getFloat(WeatherPrefs.KEY_MOON_GLOW, WeatherPrefs.DEF_MOON_GLOW);
         cMoonStars = sPrefs.getFloat(WeatherPrefs.KEY_MOON_STARS, WeatherPrefs.DEF_MOON_STARS);
         cMoonSpeed = sPrefs.getFloat(WeatherPrefs.KEY_MOON_SPEED, WeatherPrefs.DEF_MOON_SPEED);
+        cArcEnabled = sPrefs.getBoolean(WeatherPrefs.KEY_ARC_ENABLED, WeatherPrefs.DEF_ARC_ENABLED);
+        cMoonSeparateArc = sPrefs.getBoolean(WeatherPrefs.KEY_MOON_SEPARATE_ARC, WeatherPrefs.DEF_MOON_SEPARATE_ARC);
+        cSunSx = sPrefs.getFloat(WeatherPrefs.KEY_SUN_START_X, WeatherPrefs.DEF_ARC_START_X);
+        cSunSy = sPrefs.getFloat(WeatherPrefs.KEY_SUN_START_Y, WeatherPrefs.DEF_ARC_START_Y);
+        cSunPx = sPrefs.getFloat(WeatherPrefs.KEY_SUN_PEAK_X, WeatherPrefs.DEF_ARC_PEAK_X);
+        cSunPy = sPrefs.getFloat(WeatherPrefs.KEY_SUN_PEAK_Y, WeatherPrefs.DEF_ARC_PEAK_Y);
+        cSunEx = sPrefs.getFloat(WeatherPrefs.KEY_SUN_END_X, WeatherPrefs.DEF_ARC_END_X);
+        cSunEy = sPrefs.getFloat(WeatherPrefs.KEY_SUN_END_Y, WeatherPrefs.DEF_ARC_END_Y);
+        cMoonSx = sPrefs.getFloat(WeatherPrefs.KEY_MOON_START_X, cSunSx);
+        cMoonSy = sPrefs.getFloat(WeatherPrefs.KEY_MOON_START_Y, cSunSy);
+        cMoonPx = sPrefs.getFloat(WeatherPrefs.KEY_MOON_PEAK_X, cSunPx);
+        cMoonPy = sPrefs.getFloat(WeatherPrefs.KEY_MOON_PEAK_Y, cSunPy);
+        cMoonEx = sPrefs.getFloat(WeatherPrefs.KEY_MOON_END_X, cSunEx);
+        cMoonEy = sPrefs.getFloat(WeatherPrefs.KEY_MOON_END_Y, cSunEy);
+        cCelestialScale = sPrefs.getFloat(WeatherPrefs.KEY_CELESTIAL_SCALE, WeatherPrefs.DEF_CELESTIAL_SCALE);
+        cOcclusionMode = sPrefs.getInt(WeatherPrefs.KEY_OCCLUSION_MODE, WeatherPrefs.DEF_OCCLUSION_MODE);
+        cHorizonY = sPrefs.getFloat(WeatherPrefs.KEY_HORIZON_Y, WeatherPrefs.DEF_HORIZON_Y);
+        cAutoSkySens = sPrefs.getFloat(WeatherPrefs.KEY_AUTO_SKY_SENS, WeatherPrefs.DEF_AUTO_SKY_SENS);
+        cRidgeCurve = WeatherPrefs.parseRidgeCurve(sPrefs.getString(WeatherPrefs.KEY_RIDGE_CURVE, ""));
+        cLunarAuto = sPrefs.getBoolean(WeatherPrefs.KEY_LUNAR_AUTO, WeatherPrefs.DEF_LUNAR_AUTO);
+        cLunarManualDay = sPrefs.getInt(WeatherPrefs.KEY_LUNAR_MANUAL_DAY, WeatherPrefs.DEF_LUNAR_MANUAL_DAY);
+        cLockPreviewProgress = sPrefs.getBoolean(WeatherPrefs.KEY_LOCK_PREVIEW_PROGRESS, WeatherPrefs.DEF_LOCK_PREVIEW_PROGRESS);
+        cPreviewProgress = sPrefs.getFloat(WeatherPrefs.KEY_PREVIEW_PROGRESS, WeatherPrefs.DEF_PREVIEW_PROGRESS);
     }
 
     @Override
@@ -170,7 +229,7 @@ public final class MainHook implements IXposedHookLoadPackage {
         String apkPath = (lpparam.appInfo != null) ? lpparam.appInfo.sourceDir : null;
 
         if (PKG_DRESSROOM.equals(lpparam.packageName)) {
-            log("loaded DressRoom (v3.1 Universal), apk=" + apkPath);
+            log("loaded DressRoom (v3.2 Universal), apk=" + apkPath);
             hookFloatingFeature(lpparam.classLoader);
             Map<String, List<String>> found = DexFeatureFinder.findClassesByStrings(
                     apkPath, STR_AICORE_URI, STR_VISIONLVM, STR_WEATHER_LANDING);
@@ -178,14 +237,15 @@ public final class MainHook implements IXposedHookLoadPackage {
             hookPluginFlagAuto(lpparam.classLoader, found.get(STR_VISIONLVM), found.get(STR_WEATHER_LANDING));
         } else if (PKG_SPRITE.equals(lpparam.packageName)) {
             reloadCachedPrefs();
-            log("loaded SpriteWallpaper (v3.1 Universal), apk=" + apkPath);
+            log("loaded SpriteWallpaper (v3.2 Universal), apk=" + apkPath);
             Map<String, List<String>> found = DexFeatureFinder.findClassesByStrings(
                     apkPath, STR_CURRENT_WEATHER, STR_CREATE_EFFECT, STR_CREATE_EFFECT_V9,
-                    STR_AGSL_INCLUDE, STR_FOG_SHADER, STR_AI_WATERMARK_NODE);
+                    STR_AGSL_INCLUDE, STR_FOG_SHADER, STR_AI_WATERMARK_NODE, STR_FOG_EFFECT);
             hookSpriteWeatherMappingAuto(lpparam.classLoader, found.get(STR_CURRENT_WEATHER));
             hookSpriteOutdoorGuardAuto(lpparam.classLoader,
                     found.get(STR_CREATE_EFFECT), found.get(STR_CREATE_EFFECT_V9), found.get(STR_FOG_SHADER));
             hookSpriteShaderLoaderAuto(lpparam.classLoader, found.get(STR_AGSL_INCLUDE));
+            hookFogForegroundOverlayAuto(lpparam.classLoader, found.get(STR_FOG_EFFECT));
             hookRuntimeShaderUniforms();
             hookWatermarkRemovalAuto(lpparam.classLoader, found.get(STR_AI_WATERMARK_NODE));
         }
@@ -564,6 +624,7 @@ public final class MainHook implements IXposedHookLoadPackage {
                             if (getTimeMethod != null) {
                                 try { sTimePhase = parseTimePhase(getTimeMethod.invoke(param.thisObject)); } catch (Throwable ignored) {}
                             }
+                            extractSunriseSunset(param.thisObject);
                             applyWeatherOverride(param, effFog, effRainOutdoor, effRainIndoor, effSnow);
                         }
                     });
@@ -647,6 +708,8 @@ public final class MainHook implements IXposedHookLoadPackage {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
                             reloadCachedPrefs();
+                            captureForegroundCutout(param.args[0], Boolean.TRUE.equals(param.args[6]));
+                            captureAutoRidge(param.args[1]);
                             if (cForceMode != WeatherPrefs.MODE_REAL) {
                                 switch (cForceMode) {
                                     case WeatherPrefs.MODE_RAIN_OUTDOOR:
@@ -818,10 +881,19 @@ public final class MainHook implements IXposedHookLoadPackage {
         float nightDk = isNight ? cMoonDarkness : 0.0f;
         float twAmt = isTwilight ? 0.70f : 0.0f;
         int celestial = isNight ? 3 : (isTwilight ? 2 : 1);
+        float arcT = computeArcProgress(phase);
+        float[] arcPts = getActiveArcPoints(isNight, isTwilight);
+        float lunarPhase = LunarCalendarHelper.getEffectiveLunarPhase(cLunarAuto, cLunarManualDay);
+        // Priority: hand-drawn ridge > CPU-smoothed auto-detected ridge (when auto mode) > horizonY
+        float[] activeRidge = (cRidgeCurve != null)
+                ? cRidgeCurve
+                : (cOcclusionMode == WeatherPrefs.OCCLUSION_AUTO_HYBRID ? sAutoDetectedRidge : null);
         String customSrc = null;
+        boolean hasArcUniform = false;
 
         switch (weather) {
             case WeatherPrefs.MODE_SUNNY:
+                hasArcUniform = true;
                 customSrc = CustomWeatherShaders.buildUnifiedSkyAgsl(
                         celestial,
                         isTwilight ? 0.16f * cCloudyOpacity : 0.0f,
@@ -829,9 +901,13 @@ public final class MainHook implements IXposedHookLoadPackage {
                         cCloudySpeed, cCloudySkyHeight,
                         cMoonGlow,
                         isNight ? cMoonStars : 0.0f,
-                        cMoonSpeed, nightDk, 0.0f);
+                        cMoonSpeed, nightDk, 0.0f,
+                        arcPts[0], arcPts[1], arcPts[2], arcPts[3], arcPts[4], arcPts[5],
+                        cCelestialScale, lunarPhase,
+                        cOcclusionMode, cHorizonY, cAutoSkySens, activeRidge);
                 break;
             case WeatherPrefs.MODE_PARTLY_CLOUDY:
+                hasArcUniform = true;
                 customSrc = CustomWeatherShaders.buildUnifiedSkyAgsl(
                         celestial,
                         cCloudyOpacity * 0.75f,
@@ -839,9 +915,13 @@ public final class MainHook implements IXposedHookLoadPackage {
                         cCloudySpeed, cCloudySkyHeight,
                         cMoonGlow * 0.90f,
                         isNight ? cMoonStars * 0.65f : 0.0f,
-                        cMoonSpeed, nightDk, isNight ? 0.0f : 0.08f);
+                        cMoonSpeed, nightDk, isNight ? 0.0f : 0.08f,
+                        arcPts[0], arcPts[1], arcPts[2], arcPts[3], arcPts[4], arcPts[5],
+                        cCelestialScale, lunarPhase,
+                        cOcclusionMode, cHorizonY, cAutoSkySens, activeRidge);
                 break;
             case WeatherPrefs.MODE_CLOUDY:
+                hasArcUniform = true;
                 customSrc = CustomWeatherShaders.buildUnifiedSkyAgsl(
                         celestial,
                         Math.min(0.95f, cCloudyOpacity * 1.05f),
@@ -849,9 +929,13 @@ public final class MainHook implements IXposedHookLoadPackage {
                         cCloudySpeed, cCloudySkyHeight + 0.06f,
                         cMoonGlow * (isTwilight ? 0.85f : 0.65f),
                         isNight ? cMoonStars * 0.35f : 0.0f,
-                        cMoonSpeed, nightDk, isNight ? 0.0f : (isTwilight ? 0.12f : 0.25f));
+                        cMoonSpeed, nightDk, isNight ? 0.0f : (isTwilight ? 0.12f : 0.25f),
+                        arcPts[0], arcPts[1], arcPts[2], arcPts[3], arcPts[4], arcPts[5],
+                        cCelestialScale, lunarPhase,
+                        cOcclusionMode, cHorizonY, cAutoSkySens, activeRidge);
                 break;
             case WeatherPrefs.MODE_OVERCAST:
+                hasArcUniform = true;
                 customSrc = CustomWeatherShaders.buildUnifiedSkyAgsl(
                         0,
                         Math.min(0.98f, cCloudyOpacity * 1.30f),
@@ -859,7 +943,10 @@ public final class MainHook implements IXposedHookLoadPackage {
                         cCloudySpeed * 1.1f, Math.min(1.0f, cCloudySkyHeight + 0.14f),
                         0.0f, 0.0f, cMoonSpeed,
                         isNight ? Math.min(1.0f, cMoonDarkness * 1.10f) : 0.0f,
-                        isNight ? 0.20f : 0.58f);
+                        isNight ? 0.20f : 0.58f,
+                        arcPts[0], arcPts[1], arcPts[2], arcPts[3], arcPts[4], arcPts[5],
+                        cCelestialScale, lunarPhase,
+                        WeatherPrefs.OCCLUSION_OFF, cHorizonY, cAutoSkySens, null);
                 break;
             case WeatherPrefs.MODE_HAZE:
                 customSrc = CustomWeatherShaders.buildHazeAgsl(cHazeDensity, cHazeSpeed, cHazeWarmth, nightDk, twAmt);
@@ -871,11 +958,201 @@ public final class MainHook implements IXposedHookLoadPackage {
                 break;
             }
         }
-        if (customSrc == null) return;
+        if (customSrc == null) {
+            sActiveSkyShader = null;
+            return;
+        }
         try {
-            param.setResult(new RuntimeShader(customSrc));
+            RuntimeShader rs = new RuntimeShader(customSrc);
+            if (hasArcUniform) {
+                rs.setFloatUniform("celestialProgress", arcT);
+                sActiveSkyShader = rs;
+                sLastArcUpdateMs = android.os.SystemClock.elapsedRealtime();
+            } else {
+                sActiveSkyShader = null;
+            }
+            param.setResult(rs);
         } catch (Throwable t) {
+            sActiveSkyShader = null;
             log("custom AGSL compile failed (weather=" + weather + ", phase=" + phase + "): " + t);
+        }
+    }
+
+    // ==================== v3.2 Celestial Arc & Foreground Cutout Helpers ====================
+
+    private static final Pattern PAT_SUNRISE = Pattern.compile("sunriseTime=(\\d+)");
+    private static final Pattern PAT_SUNSET = Pattern.compile("sunsetTime=(\\d+)");
+
+    private static void extractSunriseSunset(Object weatherData) {
+        if (weatherData == null) return;
+        try {
+            String s = weatherData.toString();
+            Matcher m1 = PAT_SUNRISE.matcher(s);
+            if (m1.find()) {
+                long v = Long.parseLong(m1.group(1));
+                if (v > 1000000000000L) sSunriseMs = v;
+            }
+            Matcher m2 = PAT_SUNSET.matcher(s);
+            if (m2.find()) {
+                long v = Long.parseLong(m2.group(1));
+                if (v > 1000000000000L) sSunsetMs = v;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static float computeArcProgress(int phase) {
+        if (cLockPreviewProgress) {
+            return Math.max(0.0f, Math.min(1.0f, cPreviewProgress));
+        }
+        if (cForceTime == WeatherPrefs.TIME_TWILIGHT) {
+            int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+            return (hour < 12) ? 0.04f : 0.96f;
+        }
+        if (cForceTime == WeatherPrefs.TIME_DAY || cForceTime == WeatherPrefs.TIME_NIGHT) {
+            return 0.50f;
+        }
+        long now = System.currentTimeMillis();
+        Calendar cal = Calendar.getInstance();
+        float hourF = cal.get(Calendar.HOUR_OF_DAY) + cal.get(Calendar.MINUTE) / 60.0f;
+
+        if (phase != TIME_NIGHT) {
+            // Sun arc: sunrise -> sunset
+            if (sSunriseMs > 0 && sSunsetMs > sSunriseMs && Math.abs(now - sSunriseMs) < 86400000L * 2) {
+                float t = (float) (now - sSunriseMs) / (float) (sSunsetMs - sSunriseMs);
+                return Math.max(0.02f, Math.min(0.98f, t));
+            }
+            float t = (hourF - 6.0f) / 12.0f;
+            return Math.max(0.02f, Math.min(0.98f, t));
+        } else {
+            // Moon arc: sunset -> next sunrise
+            if (sSunriseMs > 0 && sSunsetMs > sSunriseMs && Math.abs(now - sSunsetMs) < 86400000L * 2) {
+                long start = sSunsetMs;
+                long end = sSunriseMs + 86400000L;
+                if (now < sSunriseMs) {
+                    start = sSunsetMs - 86400000L;
+                    end = sSunriseMs;
+                }
+                float t = (float) (now - start) / (float) Math.max(1L, end - start);
+                return Math.max(0.02f, Math.min(0.98f, t));
+            }
+            float nightH = (hourF >= 18.0f) ? (hourF - 18.0f) : (hourF + 6.0f);
+            float t = nightH / 12.0f;
+            return Math.max(0.02f, Math.min(0.98f, t));
+        }
+    }
+
+    private static float[] getActiveArcPoints(boolean isNight, boolean isTwilight) {
+        if (!cArcEnabled) {
+            float fx = isTwilight ? 0.80f : 0.83f;
+            float fy = isTwilight ? 0.17f : 0.115f;
+            return new float[] { fx, fy, fx, fy, fx, fy };
+        }
+        if (isNight && cMoonSeparateArc) {
+            return new float[] { cMoonSx, cMoonSy, cMoonPx, cMoonPy, cMoonEx, cMoonEy };
+        }
+        return new float[] { cSunSx, cSunSy, cSunPx, cSunPy, cSunEx, cSunEy };
+    }
+
+    private static void captureAutoRidge(Object bgObj) {
+        if (cOcclusionMode != WeatherPrefs.OCCLUSION_AUTO_HYBRID || cRidgeCurve != null) {
+            return;
+        }
+        if (!(bgObj instanceof Bitmap)) return;
+        try {
+            sAutoDetectedRidge = WeatherPrefs.detectSmoothRidgeFromBitmap((Bitmap) bgObj, cHorizonY, cAutoSkySens);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void captureForegroundCutout(Object fgObj, boolean hasObject) {
+        sFgCutout = null;
+        sFgCutoutValid = false;
+        if (!hasObject || !(fgObj instanceof Bitmap)) return;
+        Bitmap fg = (Bitmap) fgObj;
+        if (fg.isRecycled() || fg.getWidth() < 16 || fg.getHeight() < 16) return;
+        try {
+            // Only treat fg as a valid transparent subject cutout if top sky corners are transparent
+            int aL = Color.alpha(fg.getPixel(2, 2));
+            int aR = Color.alpha(fg.getPixel(fg.getWidth() - 3, 2));
+            if (aL < 96 && aR < 96) {
+                sFgCutout = fg;
+                sFgCutoutValid = true;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void hookFogForegroundOverlayAuto(ClassLoader cl, List<String> fogEffectCandidates) {
+        final Paint fgPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        final Rect dstRect = new Rect();
+        XC_MethodHook drawOverlay = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                // Ultra-low-power 30-min lazy arc update: runs ONLY when screen is awake & drawing,
+                // zero background timers, zero wake locks, zero shader recompilation!
+                RuntimeShader rs = sActiveSkyShader;
+                if (rs != null && cArcEnabled && !cLockPreviewProgress) {
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (now - sLastArcUpdateMs >= ARC_UPDATE_INTERVAL_MS) {
+                        sLastArcUpdateMs = now;
+                        try {
+                            rs.setFloatUniform("celestialProgress", computeArcProgress(getEffectiveTimePhase()));
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
+
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (cOcclusionMode == WeatherPrefs.OCCLUSION_OFF) return;
+                if (!sFgCutoutValid || sFgCutout == null || sFgCutout.isRecycled()) return;
+                if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Canvas)) return;
+                Canvas canvas = (Canvas) param.args[0];
+                int cw = canvas.getWidth(), ch = canvas.getHeight();
+                if (cw <= 0 || ch <= 0) return;
+
+                // Match foreground subject brightness slightly to night grading so it blends naturally
+                int phase = getEffectiveTimePhase();
+                if (phase == TIME_NIGHT && cMoonDarkness > 0.05f) {
+                    float scale = Math.max(0.28f, 1.0f - 0.62f * cMoonDarkness);
+                    ColorMatrix cm = new ColorMatrix(new float[] {
+                            scale * 0.88f, 0, 0, 0, 0,
+                            0, scale * 0.92f, 0, 0, 0,
+                            0, 0, scale * 1.08f, 0, 0,
+                            0, 0, 0, 1, 0
+                    });
+                    fgPaint.setColorFilter(new ColorMatrixColorFilter(cm));
+                } else {
+                    fgPaint.setColorFilter(null);
+                }
+                dstRect.set(0, 0, cw, ch);
+                try {
+                    canvas.drawBitmap(sFgCutout, null, dstRect, fgPaint);
+                } catch (Throwable ignored) {}
+            }
+        };
+
+        boolean hooked = false;
+        if (fogEffectCandidates != null) {
+            for (String clsName : fogEffectCandidates) {
+                Class<?> c = XposedHelpers.findClassIfExists(clsName, cl);
+                if (c == null) continue;
+                for (Method m : c.getDeclaredMethods()) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (!Modifier.isStatic(m.getModifiers())
+                            && m.getReturnType() == void.class
+                            && pts.length == 1
+                            && pts[0] == Canvas.class) {
+                        if (hook(cl, clsName, m.getName(), drawOverlay, Canvas.class)) {
+                            hooked = true;
+                            log("auto-hooked FogEffect foreground overlay: " + clsName + "." + m.getName());
+                        }
+                    }
+                }
+            }
+        }
+        if (!hooked) {
+            if (!hook(cl, "c4.a", "b", drawOverlay, Canvas.class)) {
+                hook(cl, "I3.a", "b", drawOverlay, Canvas.class);
+            }
         }
     }
 

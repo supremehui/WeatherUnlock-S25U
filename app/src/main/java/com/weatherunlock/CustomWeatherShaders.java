@@ -97,18 +97,7 @@ public final class CustomWeatherShaders {
     }
 
     /**
-     * Unified Sky Composer for Sunny / Sunset / Partly Cloudy / Cloudy / Overcast (Day & Night).
-     *
-     * @param celestialType 0=none, 1=day sun, 2=sunset sun, 3=moon
-     * @param cloudAmount   0.0 (clear) .. 1.0 (heavy overcast)
-     * @param cloudDarkness 0.0 (bright white clouds) .. 1.0 (dark storm/night clouds)
-     * @param cloudSpeed    cloud drift speed multiplier
-     * @param skyHeight     vertical coverage of clouds (0.3..1.0)
-     * @param glow          sun/moon halo intensity
-     * @param stars         star density/brightness (0 for day)
-     * @param starSpeed     twinkle/ray speed
-     * @param nightDarkness day-for-night grading strength (0 for day)
-     * @param overcastDim   daytime overcast darkening strength (0..1)
+     * Backward-compatible overload (fixed top-right celestial position, full moon, no occlusion).
      */
     public static String buildUnifiedSkyAgsl(
             int celestialType,
@@ -122,6 +111,67 @@ public final class CustomWeatherShaders {
             float nightDarkness,
             float overcastDim
     ) {
+        float fx = celestialType == 2 ? 0.80f : 0.83f;
+        float fy = celestialType == 2 ? 0.17f : 0.115f;
+        return buildUnifiedSkyAgsl(
+                celestialType, cloudAmount, cloudDarkness, cloudSpeed, skyHeight,
+                glow, stars, starSpeed, nightDarkness, overcastDim,
+                fx, fy, fx, fy, fx, fy,
+                1.0f, 0.5f,
+                WeatherPrefs.OCCLUSION_OFF, WeatherPrefs.DEF_HORIZON_Y, WeatherPrefs.DEF_AUTO_SKY_SENS, null
+        );
+    }
+
+    /**
+     * Emit a zero-array-indexing binary-tree piecewise-linear evaluator for the 24-sample ridge curve.
+     */
+    private static void appendRidgeFunction(StringBuilder sb, float[] ridge) {
+        int n = ridge.length;
+        sb.append("float sampleRidge(float x) {\n");
+        sb.append("    float u = clamp(x, 0.0, 1.0) * ").append(f(n - 1)).append(";\n");
+        appendRidgeNode(sb, ridge, 0, n - 2, "    ");
+        sb.append("}\n");
+    }
+
+    private static void appendRidgeNode(StringBuilder sb, float[] r, int lo, int hi, String indent) {
+        if (lo == hi) {
+            sb.append(indent).append("return mix(").append(f(r[lo])).append(", ").append(f(r[lo + 1]))
+              .append(", clamp(u - ").append(f(lo)).append(", 0.0, 1.0));\n");
+            return;
+        }
+        int mid = (lo + hi) / 2;
+        sb.append(indent).append("if (u < ").append(f(mid + 1)).append(") {\n");
+        appendRidgeNode(sb, r, lo, mid, indent + "    ");
+        sb.append(indent).append("} else {\n");
+        appendRidgeNode(sb, r, mid + 1, hi, indent + "    ");
+        sb.append(indent).append("}\n");
+    }
+
+    /**
+     * v3.2 Unified Sky Composer with Dynamic Uniform Arc Progress (30-min zero-recompile updates),
+     * Subject/Mountain Ridge Occlusion + Light-Wrap Bloom, and Continuous Chinese Lunar Phase.
+     */
+    public static String buildUnifiedSkyAgsl(
+            int celestialType,
+            float cloudAmount,
+            float cloudDarkness,
+            float cloudSpeed,
+            float skyHeight,
+            float glow,
+            float stars,
+            float starSpeed,
+            float nightDarkness,
+            float overcastDim,
+            float arcSx, float arcSy,
+            float arcPx, float arcPy,
+            float arcEx, float arcEy,
+            float celestialScale,
+            float lunarPhase,
+            int occlusionMode,
+            float horizonY,
+            float autoSkySens,
+            float[] ridgeCurve
+    ) {
         float cAmt = clamp(cloudAmount, 0.0f, 1.0f);
         float cDark = clamp(cloudDarkness, 0.0f, 1.0f);
         float cSpd = clamp(cloudSpeed, 0.15f, 3.5f);
@@ -131,16 +181,53 @@ public final class CustomWeatherShaders {
         float sp = clamp(starSpeed, 0.20f, 3.0f);
         float dk = clamp(nightDarkness, 0.0f, 1.0f);
         float ov = clamp(overcastDim, 0.0f, 1.0f);
+        float sx = clamp(arcSx, -0.05f, 1.05f);
+        float sy = clamp(arcSy, 0.02f, 0.88f);
+        float ex = clamp(arcEx, -0.05f, 1.05f);
+        float ey = clamp(arcEy, 0.02f, 0.88f);
+        float ctrlX = 2.0f * clamp(arcPx, -0.05f, 1.05f) - 0.5f * (sx + ex);
+        float ctrlY = 2.0f * clamp(arcPy, 0.02f, 0.88f) - 0.5f * (sy + ey);
+        float cScale = clamp(celestialScale, 0.55f, 1.75f);
+        float lPhase = lunarPhase - (float) Math.floor(lunarPhase);
+        float hY = clamp(horizonY, 0.15f, 0.88f);
+        boolean hasRidge = (ridgeCurve != null && ridgeCurve.length == WeatherPrefs.RIDGE_SAMPLES);
         float starThreshold = 0.965f - st * 0.055f;
 
-        StringBuilder sb = new StringBuilder(4096);
+        StringBuilder sb = new StringBuilder(6144);
         sb.append(COMMON_HEADER);
+        sb.append("uniform float celestialProgress;\n");
+        if (hasRidge && occlusionMode != WeatherPrefs.OCCLUSION_OFF) {
+            appendRidgeFunction(sb, ridgeCurve);
+        }
         sb.append("vec4 main(float2 fragCoord) {\n");
         sb.append("    float2 res = max(float2(screenSize), float2(1.0));\n");
         sb.append("    float2 uv = fragCoord / res;\n");
         sb.append("    float2 p = fragCoord / res.x;\n");
         sb.append("    float aspect = res.x / res.y;\n");
+        sb.append("    float arcT = clamp(celestialProgress, 0.0, 1.0);\n");
+        sb.append("    float omt = 1.0 - arcT;\n");
+        sb.append("    float2 arcPos = float2(\n");
+        sb.append("        omt * omt * ").append(f(sx)).append(" + 2.0 * omt * arcT * ").append(f(ctrlX)).append(" + arcT * arcT * ").append(f(ex)).append(",\n");
+        sb.append("        omt * omt * ").append(f(sy)).append(" + 2.0 * omt * arcT * ").append(f(ctrlY)).append(" + arcT * arcT * ").append(f(ey)).append("\n");
+        sb.append("    );\n");
+        sb.append("    float hWarm = ").append(celestialType == 2 ? "1.0" : "clamp((0.18 - min(arcT, 1.0 - arcT)) / 0.18, 0.0, 0.85)").append(";\n");
         sb.append("    vec4 col = background.eval(fragCoord * uvScaleBgd + uvOffsetBgd);\n");
+        sb.append("    vec3 origRgb = col.rgb;\n");
+
+        // 0. Compute smooth monotonic sky/mountain occlusion mask + ridge proximity for Gaussian bloom wrap
+        sb.append("    float skyVis = 1.0;\n");
+        sb.append("    float ridgeEdgeBand = 0.0;\n");
+        if (celestialType != 0 && occlusionMode != WeatherPrefs.OCCLUSION_OFF) {
+            if (hasRidge) {
+                sb.append("    float ridgeH = sampleRidge(uv.x);\n");
+                sb.append("    skyVis = smoothstep(ridgeH + 0.016, ridgeH - 0.020, uv.y);\n");
+                sb.append("    ridgeEdgeBand = exp(-abs(uv.y - ridgeH) * 28.0);\n");
+            } else {
+                sb.append("    float ridgeH = ").append(f(hY)).append(";\n");
+                sb.append("    skyVis = smoothstep(ridgeH + 0.016, ridgeH - 0.020, uv.y);\n");
+                sb.append("    ridgeEdgeBand = exp(-abs(uv.y - ridgeH) * 28.0);\n");
+            }
+        }
 
         // 1. Base atmospheric color grading (night / overcast / sunset warm wash)
         if (dk > 0.001f) {
@@ -149,12 +236,14 @@ public final class CustomWeatherShaders {
         if (ov > 0.001f) {
             sb.append("    col.rgb = applyOvercastGrade(col.rgb, uv, ").append(f(ov)).append(");\n");
         }
-        if (celestialType == 2) {
-            // Sunset / Sunrise warm golden-orange & violet twilight wash
-            sb.append("    float sunsetSky = smoothstep(0.85, 0.0, uv.y);\n");
-            sb.append("    vec3 sunsetGrad = mix(vec3(1.0, 0.56, 0.28), vec3(0.45, 0.24, 0.42), smoothstep(0.35, 0.0, uv.y));\n");
-            sb.append("    col.rgb = mix(col.rgb, col.rgb * vec3(1.08, 0.84, 0.68), 0.45 * sunsetSky);\n");
-            sb.append("    col.rgb = col.rgb + (1.0 - col.rgb) * sunsetGrad * (0.28 * sunsetSky * ").append(f(gl)).append(");\n");
+        if (celestialType == 1 || celestialType == 2) {
+            sb.append("    float twStr = ").append(celestialType == 2 ? "1.0" : "(hWarm * 0.65)").append(";\n");
+            sb.append("    if (twStr > 0.05) {\n");
+            sb.append("        float sunsetSky = smoothstep(0.85, 0.0, uv.y);\n");
+            sb.append("        vec3 sunsetGrad = mix(vec3(1.0, 0.56, 0.28), vec3(0.45, 0.24, 0.42), smoothstep(0.35, 0.0, uv.y));\n");
+            sb.append("        col.rgb = mix(col.rgb, col.rgb * vec3(1.08, 0.84, 0.68), 0.45 * twStr * sunsetSky);\n");
+            sb.append("        col.rgb = col.rgb + (1.0 - col.rgb) * sunsetGrad * (0.28 * twStr * ").append(f(gl)).append(" * sunsetSky);\n");
+            sb.append("    }\n");
         }
 
         // 2. Precompute cloud density if enabled (so clouds can realistically VEIL sun/moon/stars!)
@@ -166,7 +255,6 @@ public final class CustomWeatherShaders {
             sb.append("        float n1 = fbm3(float2(p.x * 1.35 - ct * 0.45, p.y * 2.4 + ct * 0.03));\n");
             sb.append("        float n2 = fbm3(float2(p.x * 2.25 - ct * 0.85 + 4.2, p.y * 3.4 - ct * 0.04) + float2(n1 * 0.5, n1 * 0.25));\n");
             sb.append("        cloudDetail = n2;\n");
-            // Higher cloudAmount lowers threshold for fuller coverage
             float loEdge = clamp(0.48f - cAmt * 0.24f, 0.18f, 0.48f);
             float hiEdge = clamp(0.82f - cAmt * 0.14f, 0.58f, 0.82f);
             sb.append("        float rawCloud = smoothstep(").append(f(loEdge)).append(", ").append(f(hiEdge)).append(", n1 * 0.55 + n2 * 0.55);\n");
@@ -175,52 +263,76 @@ public final class CustomWeatherShaders {
             sb.append("    }\n");
         }
 
-        // 3. Celestial body (Sun / Sunset Sun / Moon) + Stars — occluded behind clouds!
+        // 3. Celestial body (Sun / Sunset Sun / Lunar-Phase Moon) + Stars — occluded by ridge & clouds!
         if (celestialType == 1 || celestialType == 2) {
-            boolean isSunset = (celestialType == 2);
+            float baseSunR = ((celestialType == 2) ? 0.046f : 0.040f) * cScale;
             sb.append("    float stime = timeBackground * 0.35 * ").append(f(sp)).append(";\n");
-            sb.append("    float2 sunPos = float2(").append(isSunset ? "0.80" : "0.83")
-              .append(" + 0.008 * sin(stime * 0.35), ").append(isSunset ? "0.17" : "0.115")
-              .append(" + 0.005 * cos(stime * 0.28));\n");
+            sb.append("    float2 sunPos = arcPos + float2(0.004 * sin(stime * 0.35), 0.003 * cos(stime * 0.28));\n");
             sb.append("    float2 dp = (uv - sunPos) * float2(aspect, 1.0);\n");
             sb.append("    float dist = length(dp);\n");
-            sb.append("    float sunR = ").append(isSunset ? "0.046" : "0.040").append(";\n");
-            sb.append("    float disc = smoothstep(sunR + 0.007, sunR - 0.004, dist);\n");
-            sb.append("    float limb = smoothstep(sunR, 0.0, dist);\n");
-            sb.append("    vec3 discColor = ").append(isSunset
-                    ? "mix(vec3(1.0, 0.48, 0.16), vec3(1.0, 0.92, 0.68), limb);\n"
-                    : "mix(vec3(1.0, 0.88, 0.52), vec3(1.0, 0.99, 0.94), limb);\n");
-            sb.append("    float corona = exp(-max(0.0, dist - sunR * 0.7) * 14.0) * 0.75;\n");
-            sb.append("    float scatter = exp(-dist * 2.4) * 0.40;\n");
+            sb.append("    float sunR = ").append(f(baseSunR)).append(";\n");
+            sb.append("    float disc = smoothstep(sunR + 0.014, sunR - 0.008, dist);\n");
+            sb.append("    float limb = smoothstep(sunR * 1.15, 0.0, dist);\n");
+            sb.append("    vec3 dayDisc = mix(vec3(1.0, 0.90, 0.56), vec3(1.0, 0.99, 0.95), limb);\n");
+            sb.append("    vec3 setDisc = mix(vec3(1.0, 0.72, 0.36), vec3(1.0, 0.97, 0.86), pow(limb, 0.75));\n");
+            sb.append("    vec3 discColor = mix(dayDisc, setDisc, hWarm);\n");
+            sb.append("    float corona = exp(-max(0.0, dist - sunR * 0.6) * 12.5) * 0.80;\n");
+            sb.append("    float scatter = exp(-dist * 2.5) * 0.42;\n");
             sb.append("    float angle = atan(dp.y, dp.x);\n");
             sb.append("    float rays1 = 0.5 + 0.5 * sin(angle * 8.0 + stime * 0.45);\n");
             sb.append("    float rays2 = 0.5 + 0.5 * sin(angle * 15.0 - stime * 0.28 + 1.3);\n");
-            sb.append("    float rays = (rays1 * 0.6 + rays2 * 0.4) * exp(-dist * 2.8) * smoothstep(sunR * 0.5, sunR * 1.4, dist) * 0.32;\n");
+            sb.append("    float rays = (rays1 * 0.6 + rays2 * 0.4) * exp(-dist * 2.8) * smoothstep(sunR * 0.5, sunR * 1.4, dist) * 0.30;\n");
             sb.append("    float cloudAtten = 1.0 - cloudAlpha * 0.78;\n");
-            sb.append("    float glowA = clamp((corona + scatter + rays) * ").append(f(gl)).append(" * cloudAtten, 0.0, 0.90);\n");
-            sb.append("    vec3 sunTint = ").append(isSunset
-                    ? "mix(vec3(1.0, 0.52, 0.22), vec3(1.0, 0.86, 0.55), clamp(corona, 0.0, 1.0));\n"
-                    : "mix(vec3(1.0, 0.88, 0.62), vec3(1.0, 0.97, 0.88), clamp(corona, 0.0, 1.0));\n");
-            sb.append("    col.rgb = col.rgb + (1.0 - col.rgb) * sunTint * glowA * 0.72;\n");
-            sb.append("    col.rgb = mix(col.rgb, discColor, clamp(disc * (0.75 + 0.25 * ").append(f(gl)).append(") * (1.0 - cloudAlpha * 0.85), 0.0, 0.98));\n");
+            sb.append("    vec3 dayTint = mix(vec3(1.0, 0.90, 0.66), vec3(1.0, 0.98, 0.90), clamp(corona, 0.0, 1.0));\n");
+            sb.append("    vec3 setTint = mix(vec3(1.0, 0.66, 0.34), vec3(1.0, 0.94, 0.76), clamp(corona, 0.0, 1.0));\n");
+            sb.append("    vec3 sunTint = mix(dayTint, setTint, hWarm);\n");
+            // Soft Gaussian blur + atmospheric diffraction light-wrap right along the mountain ridge seam!
+            sb.append("    float seamProx = ridgeEdgeBand * exp(-dist * 6.5) * cloudAtten;\n");
+            sb.append("    if (seamProx > 0.02) {\n");
+            sb.append("        vec3 blurSeam = blurredBackground.eval(fragCoord * uvScaleBgd + uvOffsetBgd).rgb;\n");
+            sb.append("        col.rgb = mix(col.rgb, blurSeam, clamp(seamProx * 0.55, 0.0, 0.55));\n");
+            sb.append("        col.rgb = col.rgb + (1.0 - col.rgb) * sunTint * clamp(seamProx * 0.58 * ").append(f(gl)).append(", 0.0, 0.58);\n");
+            sb.append("    }\n");
+            sb.append("    float glowOcc = mix(0.28, 1.0, skyVis);\n");
+            sb.append("    float glowA = clamp((corona + scatter + rays) * ").append(f(gl)).append(" * cloudAtten * glowOcc, 0.0, 0.90);\n");
+            sb.append("    col.rgb = col.rgb + (1.0 - col.rgb) * sunTint * glowA * 0.74;\n");
+            // Blend sun core luminously (screen + soft mix) so it feels like real sunlight, not a flat sticker!
+            sb.append("    float coreMask = clamp(disc * skyVis * (0.78 + 0.22 * ").append(f(gl)).append(") * (1.0 - cloudAlpha * 0.85), 0.0, 0.96);\n");
+            sb.append("    vec3 screenCore = 1.0 - (1.0 - col.rgb) * (1.0 - discColor);\n");
+            sb.append("    col.rgb = mix(col.rgb, mix(screenCore, discColor, 0.48), coreMask);\n");
         } else if (celestialType == 3) {
+            float baseMoonR = 0.036f * cScale;
+            float theta = lPhase * 6.2831853f;
+            float sunDirX = (float) Math.sin(theta);
+            float sunDirZ = (float) (-Math.cos(theta));
+            // Illumination fraction in [0..1] for halo scaling (0 at New Moon, 1 at Full Moon)
+            float illumFrac = 0.5f * (1.0f - (float) Math.cos(theta));
+            float haloPhaseScale = 0.22f + 0.78f * illumFrac;
+
             sb.append("    float mtime = timeBackground * 0.60 * ").append(f(sp)).append(";\n");
-            sb.append("    float2 moonPos = float2(0.83, 0.115);\n");
+            sb.append("    float2 moonPos = arcPos;\n");
             sb.append("    float2 dp = (uv - moonPos) * float2(aspect, 1.0);\n");
             sb.append("    float dist = length(dp);\n");
-            sb.append("    float moonR = 0.036;\n");
+            sb.append("    float moonR = ").append(f(baseMoonR)).append(";\n");
             sb.append("    float breathe = 0.93 + 0.07 * sin(mtime * 0.50);\n");
             sb.append("    float innerHalo = exp(-max(0.0, dist - moonR * 0.7) * 15.0) * 0.72;\n");
             sb.append("    float outerHalo = exp(-dist * 2.9) * 0.45;\n");
             sb.append("    float angle = atan(dp.y, dp.x);\n");
             sb.append("    float moonRays = (0.5 + 0.5 * sin(angle * 6.0 + mtime * 0.25)) * exp(-dist * 3.5) * smoothstep(moonR * 0.8, moonR * 1.6, dist) * 0.16;\n");
             sb.append("    float cloudAtten = 1.0 - cloudAlpha * 0.75;\n");
-            sb.append("    float haloA = clamp((innerHalo + outerHalo + moonRays) * breathe * ").append(f(gl)).append(" * cloudAtten, 0.0, 0.90);\n");
+            sb.append("    float moonSeam = ridgeEdgeBand * exp(-dist * 7.5) * cloudAtten;\n");
+            sb.append("    if (moonSeam > 0.02) {\n");
+            sb.append("        vec3 blurM = applyNightGrade(blurredBackground.eval(fragCoord * uvScaleBgd + uvOffsetBgd).rgb, uv, ").append(f(dk)).append(");\n");
+            sb.append("        col.rgb = mix(col.rgb, blurM, clamp(moonSeam * 0.48, 0.0, 0.48));\n");
+            sb.append("        col.rgb = col.rgb + (1.0 - col.rgb) * vec3(0.72, 0.85, 1.0) * clamp(moonSeam * 0.40 * ").append(f(gl * haloPhaseScale)).append(", 0.0, 0.40);\n");
+            sb.append("    }\n");
+            sb.append("    float glowOcc = mix(0.24, 1.0, skyVis);\n");
+            sb.append("    float haloA = clamp((innerHalo + outerHalo + moonRays) * breathe * ").append(f(gl * haloPhaseScale)).append(" * cloudAtten * glowOcc, 0.0, 0.90);\n");
             sb.append("    col.rgb = col.rgb + (1.0 - col.rgb) * vec3(0.72, 0.85, 1.0) * haloA * 0.66;\n");
 
             if (st > 0.01f) {
-                sb.append("    if (uv.y < 0.68 && dist > moonR * 1.25) {\n");
-                sb.append("        float skyFade = smoothstep(0.68, 0.08, uv.y) * (1.0 - cloudAlpha * 0.92);\n");
+                sb.append("    if (uv.y < 0.68 && dist > moonR * 1.25 && skyVis > 0.15) {\n");
+                sb.append("        float skyFade = smoothstep(0.68, 0.08, uv.y) * (1.0 - cloudAlpha * 0.92) * skyVis;\n");
                 sb.append("        if (skyFade > 0.02) {\n");
                 sb.append("            float starSum = 0.0;\n");
                 sb.append("            float2 sUv1 = p * 22.0;\n");
@@ -244,17 +356,27 @@ public final class CustomWeatherShaders {
                 sb.append("    }\n");
             }
 
-            sb.append("    if (dist < moonR + 0.006) {\n");
+            // Physically-based 3D spherical lunar phase shading with craters & subtle earthshine
+            sb.append("    if (dist < moonR + 0.006 && skyVis > 0.01) {\n");
             sb.append("        float moonDisc = smoothstep(moonR + 0.005, moonR - 0.003, dist);\n");
             sb.append("        float2 mUv = dp / moonR;\n");
-            sb.append("        float z = sqrt(max(0.0, 1.0 - dot(mUv, mUv)));\n");
+            sb.append("        float r2 = dot(mUv, mUv);\n");
+            sb.append("        float z = sqrt(max(0.0, 1.0 - r2));\n");
+            sb.append("        float3 norm = normalize(float3(mUv.x, mUv.y, z));\n");
+            sb.append("        float3 sunDir = normalize(float3(").append(f(sunDirX)).append(", 0.10, ").append(f(sunDirZ)).append("));\n");
+            sb.append("        float ndl = dot(norm, sunDir);\n");
+            sb.append("        float litMask = smoothstep(-0.06, 0.10, ndl);\n");
             sb.append("        float maria = fbm3(mUv * 2.6 + float2(2.3, 1.7));\n");
             sb.append("        float craterMask = smoothstep(0.42, 0.76, maria);\n");
-            sb.append("        vec3 moonSurface = mix(vec3(0.96, 0.97, 0.94), vec3(0.72, 0.76, 0.84), craterMask * 0.58);\n");
-            sb.append("        float light = clamp(0.72 + 0.28 * dot(normalize(float3(mUv, z)), normalize(float3(0.35, -0.25, 0.9))), 0.52, 1.08);\n");
-            sb.append("        moonSurface *= light;\n");
-            sb.append("        moonSurface = mix(moonSurface, vec3(0.92, 0.96, 1.0), smoothstep(0.65, 1.0, length(mUv)) * 0.35);\n");
-            sb.append("        col.rgb = mix(col.rgb, moonSurface, clamp(moonDisc * (1.0 - cloudAlpha * 0.82), 0.0, 0.95));\n");
+            sb.append("        vec3 moonSurface = mix(vec3(0.96, 0.97, 0.94), vec3(0.70, 0.74, 0.82), craterMask * 0.60);\n");
+            sb.append("        float shade = clamp(0.68 + 0.36 * max(0.0, ndl), 0.55, 1.08);\n");
+            sb.append("        vec3 litColor = moonSurface * shade;\n");
+            sb.append("        litColor = mix(litColor, vec3(0.92, 0.96, 1.0), smoothstep(0.68, 1.0, length(mUv)) * 0.30);\n");
+            // Subtle earthshine on dark side + crisp crescent alpha
+            sb.append("        vec3 earthshine = col.rgb * 0.82 + vec3(0.07, 0.10, 0.16);\n");
+            sb.append("        vec3 finalMoon = mix(earthshine, litColor, litMask);\n");
+            sb.append("        float discAlpha = mix(0.28, 0.96, litMask) * moonDisc * skyVis * (1.0 - cloudAlpha * 0.82);\n");
+            sb.append("        col.rgb = mix(col.rgb, finalMoon, clamp(discAlpha, 0.0, 0.96));\n");
             sb.append("    }\n");
         }
 

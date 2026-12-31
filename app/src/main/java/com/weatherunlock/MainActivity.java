@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -145,7 +146,7 @@ public final class MainActivity extends Activity {
         String spriteVer = getPkgVersion(PKG_SPRITE);
         int mode = prefs.getInt(WeatherPrefs.KEY_FORCE_MODE, WeatherPrefs.MODE_REAL);
         int time = prefs.getInt(WeatherPrefs.KEY_FORCE_TIME, WeatherPrefs.TIME_AUTO);
-        return "=== WeatherUnlock v3.1 诊断报告 ===\n"
+        return "=== WeatherUnlock v3.2 诊断报告 ===\n"
                 + "LSPosed 跨进程配置: " + (worldReadableOk ? "已激活" : "未激活") + "\n"
                 + "机型: " + model + " | CSC: " + csc + "\n"
                 + "系统: " + oneUi + " | Android " + androidVer + "\n"
@@ -174,7 +175,7 @@ public final class MainActivity extends Activity {
 
         // Header
         TextView title = new TextView(this);
-        title.setText("WeatherUnlock v3.1");
+        title.setText("WeatherUnlock v3.2");
         title.setTextSize(23);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(cTextPrimary);
@@ -267,6 +268,30 @@ public final class MainActivity extends Activity {
 
         // Card 2: Sun / Moon / Night
         LinearLayout cardMoon = makeCard(root, "太阳 / 月亮 / 夜晚暗化滤镜参数");
+
+        // Secondary page entry: Celestial Arc + Subject/Ridge Occlusion + Chinese Lunar Phase
+        boolean arcOn = prefs.getBoolean(WeatherPrefs.KEY_ARC_ENABLED, WeatherPrefs.DEF_ARC_ENABLED);
+        int occMode = prefs.getInt(WeatherPrefs.KEY_OCCLUSION_MODE, WeatherPrefs.DEF_OCCLUSION_MODE);
+        boolean hasRidge = !prefs.getString(WeatherPrefs.KEY_RIDGE_CURVE, "").isEmpty();
+        TextView tvArcSummary = new TextView(this);
+        String occTxt = occMode == WeatherPrefs.OCCLUSION_OFF ? "遮挡已关闭"
+                : (hasRidge ? "已启用手绘山脊遮挡" : (occMode == WeatherPrefs.OCCLUSION_AUTO_HYBRID ? "自动天空+前景遮挡" : "基准地平线遮挡"));
+        tvArcSummary.setText((arcOn ? "弧线移动已开启" : "固定右上角")
+                + " · " + occTxt + "\n" + LunarCalendarHelper.getTodayLunarSummary());
+        tvArcSummary.setTextSize(12);
+        tvArcSummary.setTextColor(cTextSecondary);
+        tvArcSummary.setLineSpacing(dp(3), 1f);
+        tvArcSummary.setPadding(0, 0, 0, dp(8));
+        cardMoon.addView(tvArcSummary);
+
+        Button btnOpenArc = makeButton("☀️🌙 太阳/月亮弧线 · 主体遮挡 · 农历月相（二级设置）", cAccentBg, Color.WHITE);
+        LinearLayout.LayoutParams arcBtnLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+        arcBtnLp.bottomMargin = dp(10);
+        btnOpenArc.setLayoutParams(arcBtnLp);
+        btnOpenArc.setOnClickListener(v -> startActivity(new Intent(this, CelestialArcActivity.class)));
+        cardMoon.addView(btnOpenArc);
+
         addSlider(cardMoon, "夜晚暗度（日转夜滤镜强度）", WeatherPrefs.KEY_MOON_DARKNESS,
                 WeatherPrefs.DEF_MOON_DARKNESS, 0.00f, 1.00f, "");
         addSlider(cardMoon, "太阳 / 月亮光晕与晚霞强度", WeatherPrefs.KEY_MOON_GLOW,
