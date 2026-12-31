@@ -1,6 +1,7 @@
 package com.weatherunlock;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -12,6 +13,7 @@ import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -28,7 +30,15 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.lang.reflect.Method;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /**
@@ -41,10 +51,16 @@ public final class MainActivity extends Activity {
 
     private static final String PKG_DRESSROOM = "com.samsung.android.app.dressroom";
     private static final String PKG_SPRITE = "com.samsung.android.wallpaper.live";
+    private static final String GITHUB_REPO_URL = "https://github.com/supremehui/WeatherUnlock-S25U";
+    private static final String GITHUB_LATEST_API = "https://api.github.com/repos/supremehui/WeatherUnlock-S25U/releases/latest";
 
     private SharedPreferences prefs;
     private boolean worldReadableOk = false;
     private boolean isDark = false;
+    private Button btnAbout;
+    private String latestRemoteTag = null;
+    private String latestRemoteNotes = null;
+    private String latestDownloadUrl = null;
 
     // Theme palette
     private int cBg, cCard, cTextPrimary, cTextSecondary, cAccent, cAccentBg, cResetBg, cResetText, cBarBg, cDivider;
@@ -70,6 +86,7 @@ public final class MainActivity extends Activity {
         initPalette();
         prefs = openPrefs();
         buildUi();
+        checkGithubUpdate(true);
     }
 
     private void initPalette() {
@@ -146,7 +163,7 @@ public final class MainActivity extends Activity {
         String spriteVer = getPkgVersion(PKG_SPRITE);
         int mode = prefs.getInt(WeatherPrefs.KEY_FORCE_MODE, WeatherPrefs.MODE_REAL);
         int time = prefs.getInt(WeatherPrefs.KEY_FORCE_TIME, WeatherPrefs.TIME_AUTO);
-        return "=== WeatherUnlock v3.2 诊断报告 ===\n"
+        return "=== WeatherUnlock v3.3 诊断报告 ===\n"
                 + "LSPosed 跨进程配置: " + (worldReadableOk ? "已激活" : "未激活") + "\n"
                 + "机型: " + model + " | CSC: " + csc + "\n"
                 + "系统: " + oneUi + " | Android " + androidVer + "\n"
@@ -173,13 +190,30 @@ public final class MainActivity extends Activity {
         root.setPadding(dp(16), dp(18), dp(16), dp(20));
         scroll.addView(root);
 
-        // Header
+        // Header row: Title on left + About button on top-right
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
         TextView title = new TextView(this);
-        title.setText("WeatherUnlock v3.2");
+        title.setText("WeatherUnlock v3.3");
         title.setTextSize(23);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(cTextPrimary);
-        root.addView(title);
+        title.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        headerRow.addView(title);
+
+        btnAbout = makeButton("关于", cResetBg, cResetText);
+        btnAbout.setTextSize(13);
+        btnAbout.setTypeface(Typeface.DEFAULT_BOLD);
+        btnAbout.setPadding(dp(14), 0, dp(14), 0);
+        btnAbout.setMinWidth(0);
+        btnAbout.setMinimumWidth(0);
+        btnAbout.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)));
+        btnAbout.setOnClickListener(v -> showAboutDialog());
+        headerRow.addView(btnAbout);
+
+        root.addView(headerRow);
 
         TextView sub = new TextView(this);
         sub.setText("通用自动适配版 · One UI 8 / 8.5 / 9 全气候实景引擎");
@@ -544,5 +578,187 @@ public final class MainActivity extends Activity {
                     success ? "已落盘并瞬间刷新壁纸服务，直接锁屏看效果！" : "请授予 Root 权限，或手动重启壁纸服务",
                     Toast.LENGTH_SHORT).show());
         }).start();
+    }
+
+    // ==================== About Dialog & Auto GitHub Update Checker ====================
+
+    private String getCurrentVersionName() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return (pi.versionName != null) ? pi.versionName : "3.3-Universal";
+        } catch (Throwable t) {
+            return "3.3-Universal";
+        }
+    }
+
+    private void showAboutDialog() {
+        String curVer = getCurrentVersionName();
+        StringBuilder msg = new StringBuilder();
+        msg.append("当前版本：v").append(curVer).append("\n");
+        msg.append("开源协议：MIT 免费开源\n");
+        msg.append("适配系统：One UI 8.5 (Android 16) / One UI 9.0 (Android 17)\n");
+        msg.append("项目主页：").append(GITHUB_REPO_URL).append("\n\n");
+        if (latestRemoteTag != null && compareVersions(latestRemoteTag, curVer) > 0) {
+            msg.append("🔔 检测到新版本：").append(latestRemoteTag);
+        } else {
+            msg.append("支持纯 LSPosed 零分区写入解锁、自定义日月弧线、山脊磁力吸附遮挡与真实中国农历月相。");
+        }
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("关于 WeatherUnlock")
+                .setMessage(msg.toString())
+                .setNegativeButton("关闭", null)
+                .setNeutralButton("GitHub 主页", (d, w) -> openUrl(GITHUB_REPO_URL));
+
+        if (latestRemoteTag != null && compareVersions(latestRemoteTag, curVer) > 0) {
+            builder.setPositiveButton("下载 " + latestRemoteTag, (d, w) ->
+                    showUpdateAvailableDialog(latestRemoteTag, latestRemoteNotes, latestDownloadUrl));
+        } else {
+            builder.setPositiveButton("检查更新", (d, w) -> {
+                Toast.makeText(this, "正在连接 GitHub 检查更新...", Toast.LENGTH_SHORT).show();
+                checkGithubUpdate(false);
+            });
+        }
+        builder.show();
+    }
+
+    private void checkGithubUpdate(final boolean silent) {
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(GITHUB_LATEST_API);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                conn.setRequestProperty("Accept", "application/vnd.github+json");
+                conn.setRequestProperty("User-Agent", "WeatherUnlock-Android");
+
+                if (conn.getResponseCode() != 200) {
+                    if (!silent) {
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                "检查更新失败 (HTTP)，请检查网络或访问 GitHub", Toast.LENGTH_SHORT).show());
+                    }
+                    return;
+                }
+
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+
+                JSONObject json = new JSONObject(sb.toString());
+                final String tag = json.optString("tag_name", "").trim();
+                final String body = json.optString("body", "").trim();
+                final String htmlUrl = json.optString("html_url", GITHUB_REPO_URL + "/releases");
+                String apkUrl = htmlUrl;
+                JSONArray assets = json.optJSONArray("assets");
+                if (assets != null) {
+                    for (int i = 0; i < assets.length(); i++) {
+                        JSONObject asset = assets.optJSONObject(i);
+                        if (asset != null) {
+                            String name = asset.optString("name", "");
+                            String dl = asset.optString("browser_download_url", "");
+                            if (name.endsWith(".apk") && !dl.isEmpty()) {
+                                apkUrl = dl;
+                                break;
+                            }
+                        }
+                    }
+                }
+                final String finalDownloadUrl = apkUrl;
+                final String curVer = getCurrentVersionName();
+
+                if (tag.isEmpty()) return;
+                latestRemoteTag = tag;
+                latestRemoteNotes = body;
+                latestDownloadUrl = finalDownloadUrl;
+
+                final boolean hasNew = compareVersions(tag, curVer) > 0;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (hasNew) {
+                        if (btnAbout != null) {
+                            btnAbout.setText("关于 · 有更新");
+                            GradientDrawable bg = new GradientDrawable();
+                            bg.setColor(cAccentBg);
+                            bg.setCornerRadius(dp(12));
+                            btnAbout.setBackground(bg);
+                            btnAbout.setTextColor(Color.WHITE);
+                        }
+                        showUpdateAvailableDialog(tag, body, finalDownloadUrl);
+                    } else if (!silent) {
+                        Toast.makeText(MainActivity.this,
+                                "当前已是最新版本 (v" + curVer + ")", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            } catch (Throwable t) {
+                if (!silent) {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                            "检查更新失败，请检查网络连接", Toast.LENGTH_SHORT).show());
+                }
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }).start();
+    }
+
+    private void showUpdateAvailableDialog(String tag, String notes, final String downloadUrl) {
+        String cleanNotes = (notes == null || notes.isEmpty())
+                ? "请前往 GitHub Release 页面查看详细更新日志并下载新版 APK。"
+                : (notes.length() > 500 ? notes.substring(0, 500) + "..." : notes);
+        new AlertDialog.Builder(this)
+                .setTitle("发现新版本 " + tag)
+                .setMessage(cleanNotes)
+                .setNegativeButton("稍后再说", null)
+                .setNeutralButton("发布页", (d, w) -> openUrl(GITHUB_REPO_URL + "/releases"))
+                .setPositiveButton("直接下载 APK", (d, w) -> openUrl(downloadUrl))
+                .show();
+    }
+
+    private void openUrl(String url) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            startActivity(intent);
+        } catch (Throwable t) {
+            Toast.makeText(this, "无法打开浏览器：" + url, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /**
+     * Compare version strings such as "V3.3" vs "3.2-Universal".
+     * Returns >0 if remote is newer, 0 if equal, <0 if older.
+     */
+    private static int compareVersions(String remote, String local) {
+        int[] r = parseVersionNums(remote);
+        int[] l = parseVersionNums(local);
+        int len = Math.max(r.length, l.length);
+        for (int i = 0; i < len; i++) {
+            int rv = (i < r.length) ? r[i] : 0;
+            int lv = (i < l.length) ? l[i] : 0;
+            if (rv != lv) return Integer.compare(rv, lv);
+        }
+        return 0;
+    }
+
+    private static int[] parseVersionNums(String v) {
+        if (v == null) return new int[]{0};
+        String s = v.trim();
+        if (s.startsWith("v") || s.startsWith("V")) s = s.substring(1);
+        int dash = s.indexOf('-');
+        if (dash > 0) s = s.substring(0, dash);
+        String[] parts = s.split("\\.");
+        int[] out = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            String digits = parts[i].replaceAll("[^0-9]", "");
+            try {
+                out[i] = digits.isEmpty() ? 0 : Integer.parseInt(digits);
+            } catch (Throwable t) {
+                out[i] = 0;
+            }
+        }
+        return out;
     }
 }

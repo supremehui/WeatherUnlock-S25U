@@ -229,7 +229,7 @@ public final class MainHook implements IXposedHookLoadPackage {
         String apkPath = (lpparam.appInfo != null) ? lpparam.appInfo.sourceDir : null;
 
         if (PKG_DRESSROOM.equals(lpparam.packageName)) {
-            log("loaded DressRoom (v3.2 Universal), apk=" + apkPath);
+            log("loaded DressRoom (v3.3 Universal), apk=" + apkPath);
             hookFloatingFeature(lpparam.classLoader);
             Map<String, List<String>> found = DexFeatureFinder.findClassesByStrings(
                     apkPath, STR_AICORE_URI, STR_VISIONLVM, STR_WEATHER_LANDING);
@@ -237,7 +237,7 @@ public final class MainHook implements IXposedHookLoadPackage {
             hookPluginFlagAuto(lpparam.classLoader, found.get(STR_VISIONLVM), found.get(STR_WEATHER_LANDING));
         } else if (PKG_SPRITE.equals(lpparam.packageName)) {
             reloadCachedPrefs();
-            log("loaded SpriteWallpaper (v3.2 Universal), apk=" + apkPath);
+            log("loaded SpriteWallpaper (v3.3 Universal), apk=" + apkPath);
             Map<String, List<String>> found = DexFeatureFinder.findClassesByStrings(
                     apkPath, STR_CURRENT_WEATHER, STR_CREATE_EFFECT, STR_CREATE_EFFECT_V9,
                     STR_AGSL_INCLUDE, STR_FOG_SHADER, STR_AI_WATERMARK_NODE, STR_FOG_EFFECT);
