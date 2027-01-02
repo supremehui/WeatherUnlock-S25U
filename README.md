@@ -1,4 +1,4 @@
-# WeatherUnlock (v3.3-Universal)
+# WeatherUnlock (v3.4-Universal)
 
 ![WeatherUnlock v3.2 Banner](assets/banner-v3.2.png)
 
@@ -50,7 +50,7 @@
 ## 二、安装与快速上手
 
 1. 环境要求：已 Root（Magisk / KernelSU / APatch，支持临时 Root）+ Zygisk + **LSPosed**；
-2. 前往 [Releases 页面](https://github.com/supremehui/WeatherUnlock-S25U/releases) 下载最新版 `WeatherUnlock-v3.3-Universal.apk` 安装（与 v3.0 / v3.1 / v3.2 同签名，可直接覆盖升级）；
+2. 前往 [Releases 页面](https://github.com/supremehui/WeatherUnlock-S25U/releases) 下载最新版 `WeatherUnlock-v3.4-Universal.apk` 安装（与 v3.0 ~ v3.3 同签名，可直接覆盖升级）；
 3. 在 **LSPosed → 模块 → WeatherUnlock** 中启用，并勾选以下 **2 个作用域**：
    * `com.samsung.android.app.dressroom`（壁纸和样式）
    * `com.samsung.android.wallpaper.live`（动态壁纸）
@@ -64,6 +64,7 @@
 
 ## 三、版本更新记录
 
+* **v3.4-Universal**：新增本地日出/日落实时昼夜阶段推算 + 亮屏第 1 帧自动热替换昼夜 Shader（无需等待三星天气刷新，到点自动从太阳 → 晚霞 → 月亮切换），同时在 30 分钟亮屏懒更新时静默调用 `WeatherCommandApi.refresh()` 刷新三星天气实况（零后台唤醒、无需额外勾选天气作用域）。
 * **v3.3-Universal**：主页右上角新增「关于」入口（含开源主页与手动检查更新），启动自动检测 GitHub 最新 Release 并支持一键直链下载新版 APK。
 * **v3.2-Universal**：新增二级可视化日月弧线画板（1:1 真实屏幕比例）、手绘磁力吸附山脊遮挡 + 高斯模糊绕射光晕融合、中国农历连续月相、极致省电的 30 分钟亮屏懒更新。
 * **v3.1-Universal**：正式适配 One UI 9.0（`DressRoom 3.0.10.52` / `SpriteWallpaper 2.8.78.0`），修复锁屏「天气」入口与自动去 AI 水印。

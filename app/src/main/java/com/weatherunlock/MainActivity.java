@@ -163,7 +163,7 @@ public final class MainActivity extends Activity {
         String spriteVer = getPkgVersion(PKG_SPRITE);
         int mode = prefs.getInt(WeatherPrefs.KEY_FORCE_MODE, WeatherPrefs.MODE_REAL);
         int time = prefs.getInt(WeatherPrefs.KEY_FORCE_TIME, WeatherPrefs.TIME_AUTO);
-        return "=== WeatherUnlock v3.3 诊断报告 ===\n"
+        return "=== WeatherUnlock v3.4 诊断报告 ===\n"
                 + "LSPosed 跨进程配置: " + (worldReadableOk ? "已激活" : "未激活") + "\n"
                 + "机型: " + model + " | CSC: " + csc + "\n"
                 + "系统: " + oneUi + " | Android " + androidVer + "\n"
@@ -196,7 +196,7 @@ public final class MainActivity extends Activity {
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView title = new TextView(this);
-        title.setText("WeatherUnlock v3.3");
+        title.setText("WeatherUnlock v3.4");
         title.setTextSize(23);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(cTextPrimary);
@@ -299,6 +299,8 @@ public final class MainActivity extends Activity {
                 WeatherPrefs.KEY_HIDE_WATERMARK, WeatherPrefs.DEF_HIDE_WATERMARK);
         addCheckBox(cardMode, "雨雪天气同步叠加阴沉 / 夜晚暗化氛围滤镜",
                 WeatherPrefs.KEY_RAIN_SNOW_ATMOSPHERE, WeatherPrefs.DEF_RAIN_SNOW_ATMOSPHERE);
+        addCheckBox(cardMode, "亮屏每 30 分钟顺带静默刷新三星天气（零后台唤醒，自动同步实况）",
+                WeatherPrefs.KEY_AUTO_REFRESH_WEATHER, WeatherPrefs.DEF_AUTO_REFRESH_WEATHER);
 
         // Card 2: Sun / Moon / Night
         LinearLayout cardMoon = makeCard(root, "太阳 / 月亮 / 夜晚暗化滤镜参数");
@@ -585,9 +587,9 @@ public final class MainActivity extends Activity {
     private String getCurrentVersionName() {
         try {
             PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
-            return (pi.versionName != null) ? pi.versionName : "3.3-Universal";
+            return (pi.versionName != null) ? pi.versionName : "3.4-Universal";
         } catch (Throwable t) {
-            return "3.3-Universal";
+            return "3.4-Universal";
         }
     }
 

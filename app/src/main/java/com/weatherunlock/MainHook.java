@@ -3,6 +3,7 @@ package com.weatherunlock;
 import android.content.Context;
 import android.content.res.AssetManager;
 import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorMatrix;
@@ -107,11 +108,25 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static volatile long sSunriseMs = -1L;
     private static volatile long sSunsetMs = -1L;
     private static final long ARC_UPDATE_INTERVAL_MS = 30L * 60L * 1000L; // 30 minutes, wake-only (zero background wakeups)
+    private static final long PHASE_CHECK_INTERVAL_MS = 2L * 60L * 1000L; // 2 minutes local clock check (5ns, zero IO)
+    private static volatile ClassLoader sSpriteClassLoader = null;
     private static volatile Bitmap sFgCutout = null;
     private static volatile boolean sFgCutoutValid = false;
     private static volatile float[] sAutoDetectedRidge = null;
     private static volatile RuntimeShader sActiveSkyShader = null;
+    private static volatile int sRenderedPhase = -1;
+    private static volatile int sRenderedWeather = WeatherPrefs.MODE_STOCK_FOG;
     private static volatile long sLastArcUpdateMs = 0L;
+    private static volatile long sLastPhaseCheckMs = 0L;
+    // Cached RuntimeShader buffers & uniforms for seamless Day/Twilight/Night hot-swap
+    private static volatile BitmapShader sCachedBgShader = null;
+    private static volatile BitmapShader sCachedBlurShader = null;
+    private static volatile float sCachedUvOffX = 0f, sCachedUvOffY = 0f;
+    private static volatile float sCachedUvScaleX = 1f, sCachedUvScaleY = 1f;
+    private static volatile float sCachedScreenW = 1440f, sCachedScreenH = 3120f;
+    private static volatile float sCachedAspect = 0.4615f;
+    private static volatile float sCachedDensityBG = 0.9f, sCachedSpeedBG = 4.0f;
+    private static volatile int sCachedDeviceState = 0;
     private static XSharedPreferences sPrefs;
 
     // In-memory cached preferences (zero disk IO on per-frame render hot path)
@@ -119,6 +134,7 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static volatile int cForceTime = WeatherPrefs.TIME_AUTO;
     private static volatile boolean cHideWatermark = WeatherPrefs.DEF_HIDE_WATERMARK;
     private static volatile boolean cRainSnowAtmo = WeatherPrefs.DEF_RAIN_SNOW_ATMOSPHERE;
+    private static volatile boolean cAutoRefreshWeather = WeatherPrefs.DEF_AUTO_REFRESH_WEATHER;
     private static volatile float cRainSize = WeatherPrefs.DEF_RAIN_SIZE;
     private static volatile float cRainSpeed = WeatherPrefs.DEF_RAIN_SPEED;
     private static volatile float cRainDensity = WeatherPrefs.DEF_RAIN_DENSITY;
@@ -175,6 +191,7 @@ public final class MainHook implements IXposedHookLoadPackage {
         cForceTime = sPrefs.getInt(WeatherPrefs.KEY_FORCE_TIME, WeatherPrefs.TIME_AUTO);
         cHideWatermark = sPrefs.getBoolean(WeatherPrefs.KEY_HIDE_WATERMARK, WeatherPrefs.DEF_HIDE_WATERMARK);
         cRainSnowAtmo = sPrefs.getBoolean(WeatherPrefs.KEY_RAIN_SNOW_ATMOSPHERE, WeatherPrefs.DEF_RAIN_SNOW_ATMOSPHERE);
+        cAutoRefreshWeather = sPrefs.getBoolean(WeatherPrefs.KEY_AUTO_REFRESH_WEATHER, WeatherPrefs.DEF_AUTO_REFRESH_WEATHER);
         cRainSize = sPrefs.getFloat(WeatherPrefs.KEY_RAIN_SIZE, WeatherPrefs.DEF_RAIN_SIZE);
         cRainSpeed = sPrefs.getFloat(WeatherPrefs.KEY_RAIN_SPEED, WeatherPrefs.DEF_RAIN_SPEED);
         cRainDensity = sPrefs.getFloat(WeatherPrefs.KEY_RAIN_DENSITY, WeatherPrefs.DEF_RAIN_DENSITY);
@@ -229,15 +246,16 @@ public final class MainHook implements IXposedHookLoadPackage {
         String apkPath = (lpparam.appInfo != null) ? lpparam.appInfo.sourceDir : null;
 
         if (PKG_DRESSROOM.equals(lpparam.packageName)) {
-            log("loaded DressRoom (v3.3 Universal), apk=" + apkPath);
+            log("loaded DressRoom (v3.4 Universal), apk=" + apkPath);
             hookFloatingFeature(lpparam.classLoader);
             Map<String, List<String>> found = DexFeatureFinder.findClassesByStrings(
                     apkPath, STR_AICORE_URI, STR_VISIONLVM, STR_WEATHER_LANDING);
             hookAicoreCapabilityAuto(lpparam.classLoader, found.get(STR_AICORE_URI));
             hookPluginFlagAuto(lpparam.classLoader, found.get(STR_VISIONLVM), found.get(STR_WEATHER_LANDING));
         } else if (PKG_SPRITE.equals(lpparam.packageName)) {
+            sSpriteClassLoader = lpparam.classLoader;
             reloadCachedPrefs();
-            log("loaded SpriteWallpaper (v3.3 Universal), apk=" + apkPath);
+            log("loaded SpriteWallpaper (v3.4 Universal), apk=" + apkPath);
             Map<String, List<String>> found = DexFeatureFinder.findClassesByStrings(
                     apkPath, STR_CURRENT_WEATHER, STR_CREATE_EFFECT, STR_CREATE_EFFECT_V9,
                     STR_AGSL_INCLUDE, STR_FOG_SHADER, STR_AI_WATERMARK_NODE, STR_FOG_EFFECT);
@@ -549,10 +567,32 @@ public final class MainHook implements IXposedHookLoadPackage {
         if (cForceTime == WeatherPrefs.TIME_DAY) return TIME_DAY;
         if (cForceTime == WeatherPrefs.TIME_TWILIGHT) return TIME_TWILIGHT;
         if (cForceTime == WeatherPrefs.TIME_NIGHT) return TIME_NIGHT;
-        if (sTimePhase >= 0) return sTimePhase;
-        int h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+
+        // Live local-clock phase calculation using today's cached sunrise/sunset (never stuck on stale Weather cache!)
+        Calendar nowCal = Calendar.getInstance();
+        int nowMin = nowCal.get(Calendar.HOUR_OF_DAY) * 60 + nowCal.get(Calendar.MINUTE);
+        if (sSunriseMs > 1000000000000L && sSunsetMs > sSunriseMs) {
+            Calendar srCal = Calendar.getInstance();
+            srCal.setTimeInMillis(sSunriseMs);
+            int srMin = srCal.get(Calendar.HOUR_OF_DAY) * 60 + srCal.get(Calendar.MINUTE);
+            Calendar ssCal = Calendar.getInstance();
+            ssCal.setTimeInMillis(sSunsetMs);
+            int ssMin = ssCal.get(Calendar.HOUR_OF_DAY) * 60 + ssCal.get(Calendar.MINUTE);
+            if (ssMin > srMin + 120) {
+                if ((nowMin >= srMin - 25 && nowMin <= srMin + 35)
+                        || (nowMin >= ssMin - 35 && nowMin <= ssMin + 25)) {
+                    return TIME_TWILIGHT;
+                }
+                if (nowMin > srMin + 35 && nowMin < ssMin - 35) {
+                    return TIME_DAY;
+                }
+                return TIME_NIGHT;
+            }
+        }
+        int h = nowCal.get(Calendar.HOUR_OF_DAY);
         if (h >= 19 || h < 6) return TIME_NIGHT;
         if (h == 6 || h == 17 || h == 18) return TIME_TWILIGHT;
+        if (sTimePhase >= 0) return sTimePhase;
         return TIME_DAY;
     }
 
@@ -873,9 +913,22 @@ public final class MainHook implements IXposedHookLoadPackage {
     private void handleSkyCustomShader(XC_MethodHook.MethodHookParam param) {
         reloadCachedPrefs();
         int weather = resolveWeatherType();
-        if (weather == WeatherPrefs.MODE_STOCK_FOG) return;
-
+        if (weather == WeatherPrefs.MODE_STOCK_FOG) {
+            sActiveSkyShader = null;
+            return;
+        }
         int phase = getEffectiveTimePhase();
+        RuntimeShader rs = buildSkyRuntimeShader(weather, phase);
+        if (rs != null) {
+            sRenderedWeather = weather;
+            sRenderedPhase = phase;
+            sLastArcUpdateMs = android.os.SystemClock.elapsedRealtime();
+            sLastPhaseCheckMs = sLastArcUpdateMs;
+            param.setResult(rs);
+        }
+    }
+
+    private RuntimeShader buildSkyRuntimeShader(int weather, int phase) {
         boolean isNight = (phase == TIME_NIGHT);
         boolean isTwilight = (phase == TIME_TWILIGHT);
         float nightDk = isNight ? cMoonDarkness : 0.0f;
@@ -884,7 +937,6 @@ public final class MainHook implements IXposedHookLoadPackage {
         float arcT = computeArcProgress(phase);
         float[] arcPts = getActiveArcPoints(isNight, isTwilight);
         float lunarPhase = LunarCalendarHelper.getEffectiveLunarPhase(cLunarAuto, cLunarManualDay);
-        // Priority: hand-drawn ridge > CPU-smoothed auto-detected ridge (when auto mode) > horizonY
         float[] activeRidge = (cRidgeCurve != null)
                 ? cRidgeCurve
                 : (cOcclusionMode == WeatherPrefs.OCCLUSION_AUTO_HYBRID ? sAutoDetectedRidge : null);
@@ -960,21 +1012,21 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
         if (customSrc == null) {
             sActiveSkyShader = null;
-            return;
+            return null;
         }
         try {
             RuntimeShader rs = new RuntimeShader(customSrc);
             if (hasArcUniform) {
                 rs.setFloatUniform("celestialProgress", arcT);
                 sActiveSkyShader = rs;
-                sLastArcUpdateMs = android.os.SystemClock.elapsedRealtime();
             } else {
                 sActiveSkyShader = null;
             }
-            param.setResult(rs);
+            return rs;
         } catch (Throwable t) {
             sActiveSkyShader = null;
             log("custom AGSL compile failed (weather=" + weather + ", phase=" + phase + "): " + t);
+            return null;
         }
     }
 
@@ -1086,16 +1138,37 @@ public final class MainHook implements IXposedHookLoadPackage {
         XC_MethodHook drawOverlay = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                // Ultra-low-power 30-min lazy arc update: runs ONLY when screen is awake & drawing,
-                // zero background timers, zero wake locks, zero shader recompilation!
+                // Ultra-low-power wake-only check: runs ONLY when screen is awake & drawing,
+                // zero background timers, zero wake locks!
                 RuntimeShader rs = sActiveSkyShader;
-                if (rs != null && cArcEnabled && !cLockPreviewProgress) {
-                    long now = android.os.SystemClock.elapsedRealtime();
-                    if (now - sLastArcUpdateMs >= ARC_UPDATE_INTERVAL_MS) {
+                if (rs == null) return;
+                long now = android.os.SystemClock.elapsedRealtime();
+
+                // 1. Every 2 min (5ns timestamp check): auto hot-swap Day <-> Twilight <-> Night shader
+                if (cForceTime == WeatherPrefs.TIME_AUTO && now - sLastPhaseCheckMs >= PHASE_CHECK_INTERVAL_MS) {
+                    sLastPhaseCheckMs = now;
+                    int livePhase = getEffectiveTimePhase();
+                    if (livePhase != sRenderedPhase && sCachedBgShader != null) {
+                        hotSwapSkyShader(param.thisObject, livePhase);
+                        rs = sActiveSkyShader;
                         sLastArcUpdateMs = now;
+                        if (cAutoRefreshWeather) {
+                            triggerSamsungWeatherRefresh();
+                        }
+                        return;
+                    }
+                }
+
+                // 2. Every 30 min: update arc position uniform + optional silent Samsung Weather refresh
+                if (now - sLastArcUpdateMs >= ARC_UPDATE_INTERVAL_MS) {
+                    sLastArcUpdateMs = now;
+                    if (cArcEnabled && !cLockPreviewProgress && rs != null) {
                         try {
                             rs.setFloatUniform("celestialProgress", computeArcProgress(getEffectiveTimePhase()));
                         } catch (Throwable ignored) {}
+                    }
+                    if (cAutoRefreshWeather) {
+                        triggerSamsungWeatherRefresh();
                     }
                 }
             }
@@ -1156,6 +1229,78 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
     }
 
+    private void hotSwapSkyShader(Object fogEffect, int newPhase) {
+        if (fogEffect == null || sCachedBgShader == null) return;
+        try {
+            RuntimeShader newRs = buildSkyRuntimeShader(sRenderedWeather, newPhase);
+            if (newRs == null) return;
+
+            // Replay cached Samsung buffers & uniforms onto the new phase shader
+            newRs.setInputBuffer("background", sCachedBgShader);
+            if (sCachedBlurShader != null) {
+                newRs.setInputBuffer("blurredBackground", sCachedBlurShader);
+            } else {
+                newRs.setInputBuffer("blurredBackground", sCachedBgShader);
+            }
+            newRs.setFloatUniform("uvOffsetBgd", sCachedUvOffX, sCachedUvOffY);
+            newRs.setFloatUniform("uvScaleBgd", sCachedUvScaleX, sCachedUvScaleY);
+            newRs.setFloatUniform("screenSize", sCachedScreenW, sCachedScreenH);
+            newRs.setFloatUniform("screenAspectRatio", sCachedAspect);
+            newRs.setFloatUniform("densityBGFactor", sCachedDensityBG);
+            newRs.setFloatUniform("speedBGFactor", sCachedSpeedBG);
+            newRs.setIntUniform("deviceAndState", sCachedDeviceState);
+
+            // Swap Paint.setShader(newRs) and the RuntimeShader holder field on FogEffect
+            boolean swappedPaint = false;
+            for (Field f : fogEffect.getClass().getDeclaredFields()) {
+                f.setAccessible(true);
+                Object val = f.get(fogEffect);
+                if (val == null) continue;
+                if (val instanceof Paint) {
+                    ((Paint) val).setShader(newRs);
+                    swappedPaint = true;
+                } else if (!(val instanceof Bitmap) && !f.getType().isPrimitive()) {
+                    // Check if this holder (e.g. c4.b / I3.b extending U0.f) contains a RuntimeShader field
+                    for (Class<?> hc = val.getClass(); hc != null && hc != Object.class; hc = hc.getSuperclass()) {
+                        for (Field hf : hc.getDeclaredFields()) {
+                            if (hf.getType() == RuntimeShader.class) {
+                                hf.setAccessible(true);
+                                hf.set(val, newRs);
+                            }
+                        }
+                    }
+                }
+            }
+            if (swappedPaint) {
+                sRenderedPhase = newPhase;
+                log("hot-swapped sky shader to phase=" + newPhase);
+            }
+        } catch (Throwable t) {
+            log("hotSwapSkyShader failed: " + t);
+        }
+    }
+
+    private static void triggerSamsungWeatherRefresh() {
+        final ClassLoader cl = sSpriteClassLoader;
+        if (cl == null) return;
+        Thread t = new Thread(() -> {
+            try {
+                Class<?> atCls = Class.forName("android.app.ActivityThread");
+                Object app = atCls.getMethod("currentApplication").invoke(null);
+                if (!(app instanceof Context)) return;
+                Class<?> apiCls = XposedHelpers.findClassIfExists(
+                        "com.samsung.android.weather.api.command.WeatherCommandApi", cl);
+                if (apiCls == null) return;
+                Object instance = apiCls.getField("INSTANCE").get(null);
+                Method refresh = apiCls.getMethod("refresh", Context.class);
+                refresh.invoke(instance, (Context) app);
+                log("triggered silent Samsung Weather background refresh (30-min wake)");
+            } catch (Throwable ignored) {}
+        }, "WU-WeatherRefresh");
+        t.setDaemon(true);
+        t.start();
+    }
+
     // ==================== Rain & Snow Uniform Tuning ====================
 
     private static int getRainTier() {
@@ -1178,6 +1323,43 @@ public final class MainHook implements IXposedHookLoadPackage {
     private void hookRuntimeShaderUniforms() {
         if (Build.VERSION.SDK_INT < 33) return;
         try {
+            // Cache background / blurredBackground BitmapShaders for seamless Day/Night hot-swap
+            XposedHelpers.findAndHookMethod(
+                    RuntimeShader.class, "setInputBuffer", String.class, BitmapShader.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.thisObject != sActiveSkyShader) return;
+                            String name = (String) param.args[0];
+                            if ("background".equals(name)) {
+                                sCachedBgShader = (BitmapShader) param.args[1];
+                            } else if ("blurredBackground".equals(name)) {
+                                sCachedBlurShader = (BitmapShader) param.args[1];
+                            }
+                        }
+                    });
+
+            // Cache vec2 uniforms (uvOffsetBgd, uvScaleBgd, screenSize)
+            XposedHelpers.findAndHookMethod(
+                    RuntimeShader.class, "setFloatUniform", String.class, float.class, float.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.thisObject != sActiveSkyShader) return;
+                            String name = (String) param.args[0];
+                            if ("uvOffsetBgd".equals(name)) {
+                                sCachedUvOffX = (Float) param.args[1];
+                                sCachedUvOffY = (Float) param.args[2];
+                            } else if ("uvScaleBgd".equals(name)) {
+                                sCachedUvScaleX = (Float) param.args[1];
+                                sCachedUvScaleY = (Float) param.args[2];
+                            } else if ("screenSize".equals(name)) {
+                                sCachedScreenW = (Float) param.args[1];
+                                sCachedScreenH = (Float) param.args[2];
+                            }
+                        }
+                    });
+
             XposedHelpers.findAndHookMethod(
                     RuntimeShader.class, "setFloatUniform", String.class, float.class,
                     new XC_MethodHook() {
@@ -1185,6 +1367,18 @@ public final class MainHook implements IXposedHookLoadPackage {
                         protected void beforeHookedMethod(MethodHookParam param) {
                             String name = (String) param.args[0];
                             if (name == null) return;
+                            if (param.thisObject == sActiveSkyShader) {
+                                if ("screenAspectRatio".equals(name)) {
+                                    sCachedAspect = (Float) param.args[1];
+                                    return;
+                                } else if ("densityBGFactor".equals(name)) {
+                                    sCachedDensityBG = (Float) param.args[1];
+                                    return;
+                                } else if ("speedBGFactor".equals(name)) {
+                                    sCachedSpeedBG = (Float) param.args[1];
+                                    return;
+                                }
+                            }
                             char first = name.charAt(0);
                             if (first != 'r' && first != 'f' && first != 's' && first != 'a') return;
                             switch (name) {
@@ -1226,6 +1420,10 @@ public final class MainHook implements IXposedHookLoadPackage {
                         protected void beforeHookedMethod(MethodHookParam param) {
                             String name = (String) param.args[0];
                             if (name == null) return;
+                            if (param.thisObject == sActiveSkyShader && "deviceAndState".equals(name)) {
+                                sCachedDeviceState = (Integer) param.args[1];
+                                return;
+                            }
                             switch (name) {
                                 case "rainDepth": {
                                     int tier = getRainTier();

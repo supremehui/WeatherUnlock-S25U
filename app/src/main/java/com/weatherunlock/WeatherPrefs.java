@@ -29,8 +29,10 @@ public final class WeatherPrefs {
     // Global toggles
     public static final String KEY_HIDE_WATERMARK = "hide_watermark";
     public static final String KEY_RAIN_SNOW_ATMOSPHERE = "rain_snow_atmosphere";
+    public static final String KEY_AUTO_REFRESH_WEATHER = "auto_refresh_weather";
     public static final boolean DEF_HIDE_WATERMARK = true;
     public static final boolean DEF_RAIN_SNOW_ATMOSPHERE = true;
+    public static final boolean DEF_AUTO_REFRESH_WEATHER = true;
 
     // Rain tuning
     public static final String KEY_RAIN_SIZE = "rain_size";
